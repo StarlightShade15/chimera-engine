@@ -3,15 +3,17 @@
 
 #include <map>
 #include <mutex>
+#include <unordered_map>
 
 namespace chimera::cuda {
 namespace {
 
-// Header keeps the block size so release() can return it to the right bucket.
-constexpr std::size_t kHeader = 64;
-
+// Block sizes are tracked host-side. A device pointer must never be
+// dereferenced on the host, so the allocator cannot store a size header
+// inside the device block.
 std::mutex g_mutex;
-std::multimap<std::size_t, void*> g_free;  // usable bytes -> user pointer
+std::multimap<std::size_t, void*> g_free;            // free blocks, by size
+std::unordered_map<void*, std::size_t> g_sizes;      // live blocks, by pointer
 std::size_t g_live = 0;
 std::size_t g_reserved = 0;
 bool g_device_ready = false;
@@ -63,36 +65,41 @@ void* allocate(std::size_t bytes) {
     ensure_device();
     if (bytes == 0) bytes = 1;
     std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_free.lower_bound(bytes);
-    if (it != g_free.end()) {
-        void* pointer = it->second;
-        g_free.erase(it);
-        g_live += bytes;
+
+    auto reusable = g_free.lower_bound(bytes);
+    if (reusable != g_free.end()) {
+        void* pointer = reusable->second;
+        const std::size_t block = reusable->first;
+        g_free.erase(reusable);
+        g_sizes.emplace(pointer, block);
+        g_live += block;
         return pointer;
     }
-    void* base = nullptr;
-    CHIMERA_CUDA_CHECK(cudaMalloc(&base, bytes + kHeader));
-    *reinterpret_cast<std::size_t*>(base) = bytes;
+
+    void* pointer = nullptr;
+    CHIMERA_CUDA_CHECK(cudaMalloc(&pointer, bytes));
+    g_sizes.emplace(pointer, bytes);
     g_live += bytes;
-    g_reserved += bytes + kHeader;
-    return static_cast<char*>(base) + kHeader;
+    g_reserved += bytes;
+    return pointer;
 }
 
 void release(void* pointer) noexcept {
     if (pointer == nullptr) return;
-    void* base = static_cast<char*>(pointer) - kHeader;
-    const std::size_t bytes = *reinterpret_cast<std::size_t*>(base);
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (g_live >= bytes) g_live -= bytes;
-    g_free.emplace(bytes, pointer);
+    auto entry = g_sizes.find(pointer);
+    if (entry == g_sizes.end()) return;  // unknown or already released
+    const std::size_t block = entry->second;
+    g_sizes.erase(entry);
+    if (g_live >= block) g_live -= block;
+    g_free.emplace(block, pointer);
 }
 
 void trim() noexcept {
     std::lock_guard<std::mutex> lock(g_mutex);
     for (const auto& entry : g_free) {
-        void* base = static_cast<char*>(entry.second) - kHeader;
-        cudaFree(base);
-        g_reserved -= entry.first + kHeader;
+        cudaFree(entry.second);
+        if (g_reserved >= entry.first) g_reserved -= entry.first;
     }
     g_free.clear();
 }

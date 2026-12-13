@@ -87,6 +87,9 @@ if(CHIMERA_ENABLE_CUDA)
     )
     target_link_libraries(chimera_cuda PUBLIC CUDA::cudart CUDA::cublas)
 
+    # Targeting Pascal (sm_60/61) on purpose; silence NVCC's deprecation notice.
+    target_compile_options(chimera_cuda PRIVATE -Wno-deprecated-gpu-targets)
+
     add_executable(chimera_gpu_probe tools/chimera_gpu_probe.cpp)
     target_link_libraries(chimera_gpu_probe PRIVATE chimera_cuda)
 endif()
