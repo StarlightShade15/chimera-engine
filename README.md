@@ -269,6 +269,22 @@ harness found the one algebra bug the type check could not: `gemm_tn` passed `ld
 of `m`, which corrupts every `A^T B` weight gradient whenever the contraction length differs
 from the output width. It is fixed; the shim is not a substitute for `--check` on the card.
 
+Measured on the GTX 1080 (sm_61, 20 SMs), CUDA 12.8, 6M geometry, batch 2 x sequence 32:
+
+```
+parameters          : 6089237 (device resident)
+cpu loss            : 8.36198235
+gpu loss            : 8.36198139
+loss relative error : 0.00000011
+worst gradient      : token_embedding
+max abs difference  : 0.00000399
+max relative error  : 0.00001040
+verdict             : PASS
+```
+
+The twelve worst tensors are all DeltaNet projections and the controller, at 6e-6 to 1e-5
+relative -- the size of FP32 accumulation-order noise, and none of them on the loss.
+
 Fidelity details that are easy to get silently wrong, and are therefore explicit:
 
 * all arithmetic is FP32, including the double accumulators the CPU path uses for norms and the
