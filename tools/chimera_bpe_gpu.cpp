@@ -5,10 +5,15 @@
 //
 // --verify also trains on the CPU and compares both tokenizer blobs byte for
 // byte, which is the only honest way to claim the GPU path is correct.
+//
+// The phase breakdown exists to answer "is it using the whole card?": it reports
+// device time per kernel plus how many rewrite blocks were launched over how
+// many SMs.
 
 #include "chimera/data/bpe.hpp"
 #include "chimera/data/bpe_cuda.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -26,18 +31,20 @@ struct Options {
     std::size_t vocabulary = 4096;
     std::size_t limit_bytes = 0;
     bool verify = false;
+    bool phases = false;
 };
 
 void usage() {
     std::cout
         << "usage: chimera_bpe_gpu --input PATH [--output PATH] [--vocab N]\n"
-           "                       [--limit-bytes N] [--verify]\n"
+           "                       [--limit-bytes N] [--verify] [--phases]\n"
            "\n"
            "  --input PATH      corpus to train on\n"
            "  --vocab N         target vocabulary size (default 4096, max 4096 on GPU)\n"
            "  --output PATH     where to write the tokenizer\n"
            "  --limit-bytes N   only read the first N bytes of the corpus\n"
-           "  --verify          also train on the CPU and diff both tokenizers\n";
+           "  --verify          also train on the CPU and diff both tokenizers\n"
+           "  --phases          print per-kernel device time and launch geometry\n";
 }
 
 Options parse(int argc, char** argv) {
@@ -58,6 +65,8 @@ Options parse(int argc, char** argv) {
             options.limit_bytes = static_cast<std::size_t>(std::stoull(next("--limit-bytes")));
         } else if (flag == "--verify") {
             options.verify = true;
+        } else if (flag == "--phases") {
+            options.phases = true;
         } else if (flag == "-h" || flag == "--help") {
             usage();
             std::exit(0);
@@ -82,6 +91,45 @@ std::string read_file(const std::string& path, std::size_t limit_bytes) {
 double seconds(std::chrono::steady_clock::time_point start,
                std::chrono::steady_clock::time_point stop) {
     return std::chrono::duration<double>(stop - start).count();
+}
+
+void print_phases(const chimera::data::GpuBpePhases& phases, double elapsed) {
+    if (!phases.used_gpu) {
+        std::printf("gpu phases          : not applicable (CPU fallback)\n");
+        return;
+    }
+    const double device_total = phases.counting + phases.anchoring +
+                                phases.selecting + phases.compacting +
+                                phases.bookkeeping;
+    const auto share = [&](double value) {
+        return device_total > 0.0 ? (100.0 * value / device_total) : 0.0;
+    };
+    std::printf("  counting          : %7.3f s (%5.1f%%)  histogram clear + atomics + argmax\n",
+                phases.counting, share(phases.counting));
+    std::printf("  anchoring         : %7.3f s (%5.1f%%)  match flags + window anchors\n",
+                phases.anchoring, share(phases.anchoring));
+    std::printf("  selecting         : %7.3f s (%5.1f%%)  overlap resolution\n",
+                phases.selecting, share(phases.selecting));
+    std::printf("  compacting        : %7.3f s (%5.1f%%)  prefix sum + compaction\n",
+                phases.compacting, share(phases.compacting));
+    std::printf("  bookkeeping       : %7.3f s (%5.1f%%)  per-window carry/offset transfers\n",
+                phases.bookkeeping, share(phases.bookkeeping));
+
+    const double rewrite = phases.anchoring + phases.selecting + phases.compacting;
+    std::printf("  rewrite blocks    : %d windows over %d SMs (%.1f blocks/SM)\n",
+                phases.windows, phases.multiprocessors,
+                phases.multiprocessors > 0
+                    ? static_cast<double>(phases.windows) / phases.multiprocessors
+                    : 0.0);
+    std::printf("  rewrite total     : %7.3f s (%5.1f%%)  %s\n", rewrite,
+                share(rewrite),
+                phases.multiprocessors > 0 && phases.windows >= phases.multiprocessors
+                    ? "all SMs engaged"
+                    : "under-filled grid");
+    if (elapsed > 0.0) {
+        std::printf("  host remainder    : %7.3f s  tokenizer build, allocs, frees\n",
+                    elapsed - phases.total);
+    }
 }
 
 }  // namespace
@@ -118,14 +166,16 @@ int main(int argc, char** argv) {
             std::printf("cpu train           : %.2f s\n", seconds(start, stop));
         }
 
+        chimera::data::GpuBpePhases phases;
         const auto start = std::chrono::steady_clock::now();
         const auto tokenizer =
-            chimera::data::train_on_gpu(text, options.vocabulary);
+            chimera::data::train_on_gpu(text, options.vocabulary, &phases);
         const auto stop = std::chrono::steady_clock::now();
         const double elapsed = seconds(start, stop);
 
         std::printf("gpu train           : %.2f s (%zu merges)\n", elapsed,
                     tokenizer.merge_count());
+        if (options.phases) print_phases(phases, elapsed);
 
         if (options.verify) {
             const std::string gpu_blob = tokenizer.to_blob();

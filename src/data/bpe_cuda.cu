@@ -2,34 +2,51 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // GPU BPE training.
 //
 // The CPU trainer rescans the whole symbol sequence once per merge, which is
 // O(text * vocabulary). This keeps the sequence resident on the device and runs
-// three kernels per merge:
+// four kernels per merge:
 //
 //   1. count_pairs  - one atomicAdd per adjacent pair into a dense
 //                     vocab*vocab histogram (67 MB at vocab 4096)
 //   2. argmax_pairs - packs (count, ~index) so an unsigned max resolves ties to
 //                     the lowest pair key, matching the CPU rule exactly
-//   3. rewrite      - replaces every non-overlapping (left, right) with the new
-//                     id, resolving overlapping matches left-to-right
+//   3. anchor       - marks pair starts and records, per 1024-symbol window, the
+//                     absolute index of the last non-matching position
+//   4. select       - decides which starts merge, in absolute coordinates
+//   5. compact      - copies survivors into the other buffer
 //
-// Every scan is Hillis-Steele with ping-pong buffers: a step reads one array and
-// writes the other, so no thread ever observes a half-updated value.
+// Steps 3-5 are one block per window, so every SM participates. The only
+// cross-window dependencies are one 64-bit anchor and one 64-bit offset per
+// window; both are resolved on the host, which is a few thousand integers per
+// merge and negligible next to the sequence scan.
+//
+// The parity rule is ((index - anchor - 1) & 1) == 0 where anchor is the nearest
+// non-matching position at or before `index`. Working in absolute coordinates is
+// what lets windows run independently: a window never needs its neighbour's
+// selection, only where the current run of matches began. The earlier
+// single-block version needed a carry flag at every window boundary precisely
+// because it worked in window-relative coordinates.
+//
+// Every shared-memory scan is Hillis-Steele with ping-pong buffers, so no thread
+// ever reads a value another thread is writing in the same step.
 
 namespace chimera::data {
 namespace {
 
-constexpr int kChunk = 1024;   // symbols per rewrite window
-constexpr int kThreads = 1024; // one thread per element, no strided loops
+constexpr int kChunk = 1024;    // symbols per rewrite window
+constexpr int kThreads = 1024;  // one thread per element, no strided loops
+constexpr int kCountBlocks = 512;
 
 void check(cudaError_t status, const char* what) {
     if (status != cudaSuccess) {
@@ -75,7 +92,7 @@ __global__ void argmax_kernel(const std::uint32_t* __restrict__ histogram,
     scratch[threadIdx.x] = local;
     __syncthreads();
     for (int stride2 = kThreads / 2; stride2 > 0; stride2 >>= 1) {
-        if (threadIdx.x < stride2) {
+        if (static_cast<int>(threadIdx.x) < stride2) {
             const unsigned long long other = scratch[threadIdx.x + stride2];
             if (other > scratch[threadIdx.x]) scratch[threadIdx.x] = other;
         }
@@ -86,112 +103,162 @@ __global__ void argmax_kernel(const std::uint32_t* __restrict__ histogram,
     }
 }
 
-__global__ void rewrite_kernel(std::uint32_t* __restrict__ symbols,
-                               std::size_t count,
-                               std::uint32_t left,
-                               std::uint32_t right,
-                               std::uint32_t merged,
-                               std::size_t* __restrict__ out_count) {
-    __shared__ std::uint32_t values[kChunk];
-    __shared__ std::uint8_t matched[kChunk];
-    __shared__ std::uint8_t selected[kChunk];
-    __shared__ std::uint8_t emit[kChunk];
-    __shared__ std::int16_t scan_a[kChunk];
-    __shared__ std::int16_t scan_b[kChunk];
-    __shared__ std::uint16_t sum_a[kChunk];
-    __shared__ std::uint16_t sum_b[kChunk];
-    __shared__ std::uint32_t carry;
+// Marks pair starts and reports, per window, the absolute index of the last
+// non-matching position, or -1 when the whole window is a run of matches.
+__global__ void anchor_kernel(const std::uint32_t* __restrict__ symbols,
+                              std::size_t count,
+                              std::uint32_t left,
+                              std::uint32_t right,
+                              std::uint8_t* __restrict__ matched,
+                              long long* __restrict__ last_anchor) {
+    __shared__ std::int32_t scan_a[kChunk];
+    __shared__ std::int32_t scan_b[kChunk];
 
+    const std::size_t base = static_cast<std::size_t>(blockIdx.x) * kChunk;
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid == 0) carry = 0U;
+    const std::size_t index = base + static_cast<std::size_t>(tid);
+    const bool inside = index < count;
+    const std::size_t limit =
+        (count - base) < static_cast<std::size_t>(kChunk)
+            ? (count - base)
+            : static_cast<std::size_t>(kChunk);
+
+    std::uint8_t hit = 0U;
+    if (inside) {
+        hit = (index + 1 < count && symbols[index] == left &&
+               symbols[index + 1] == right)
+                  ? 1U
+                  : 0U;
+        matched[index] = hit;
+    }
     __syncthreads();
 
-    std::size_t written = 0;
-
-    for (std::size_t base = 0; base < count; base += kChunk) {
-        const std::size_t remaining = count - base;
-        const int limit =
-            remaining < static_cast<std::size_t>(kChunk)
-                ? static_cast<int>(remaining)
-                : kChunk;
-
-        // 1. Stage the window and mark pair starts. Reads touch symbols[] for
-        //    position t+1, which may sit in the next window; that is safe
-        //    because nothing has been written past `base + kChunk` yet.
-        values[tid] = (tid < limit) ? symbols[base + tid] : 0U;
-        matched[tid] = 0U;
-        if (tid < limit && base + tid + 1 < count &&
-            values[tid] == left && symbols[base + tid + 1] == right) {
-            matched[tid] = 1U;
-        }
+    scan_a[tid] = hit ? -1 : tid;
+    __syncthreads();
+    for (int step = 1; step < kChunk; step <<= 1) {
+        const int source = tid - step;
+        const std::int32_t mine = scan_a[tid];
+        const std::int32_t other =
+            (source >= 0) ? scan_a[source] : static_cast<std::int32_t>(-1);
+        scan_b[tid] = (other > mine) ? other : mine;
         __syncthreads();
-
-        // 2. Inclusive max-scan of (matched ? -1 : index) gives the nearest
-        //    non-matching index at or before each position. -1 means the run
-        //    of matches started before this window.
-        scan_a[tid] = matched[tid] ? static_cast<std::int16_t>(-1)
-                                   : static_cast<std::int16_t>(tid);
-        __syncthreads();
-        for (int step = 1; step < kChunk; step <<= 1) {
-            const int source = tid - step;
-            const std::int16_t mine = scan_a[tid];
-            const std::int16_t other = (source >= 0) ? scan_a[source]
-                                                     : static_cast<std::int16_t>(-1);
-            scan_b[tid] = (other > mine) ? other : mine;
-            __syncthreads();
-            scan_a[tid] = scan_b[tid];
-            __syncthreads();
-        }
-
-        // 3. Resolve overlap: within a run of matches, take every other one.
-        if (tid < limit) {
-            const std::int16_t zero = scan_a[tid];
-            const int start = (zero < 0) ? 0 : static_cast<int>(zero) + 1;
-            const int shift = (zero < 0 && carry != 0U) ? 1 : 0;
-            const int position = tid - start;
-            selected[tid] = (matched[tid] != 0U && (((position + shift) & 1) == 0))
-                                ? 1U
-                                : 0U;
-        } else {
-            selected[tid] = 0U;
-        }
-        __syncthreads();
-
-        // 4. A symbol survives unless the position before it started a pair.
-        emit[tid] = (tid == 0) ? static_cast<std::uint8_t>(1U - carry)
-                               : static_cast<std::uint8_t>(1U - selected[tid - 1]);
-        __syncthreads();
-
-        // 5. Inclusive prefix sum of emit -> output slot for each survivor.
-        sum_a[tid] = static_cast<std::uint16_t>(emit[tid]);
-        __syncthreads();
-        for (int step = 1; step < kChunk; step <<= 1) {
-            const int source = tid - step;
-            const std::uint16_t mine = sum_a[tid];
-            const std::uint16_t other =
-                (source >= 0) ? sum_a[source] : static_cast<std::uint16_t>(0);
-            sum_b[tid] = static_cast<std::uint16_t>(mine + other);
-            __syncthreads();
-            sum_a[tid] = sum_b[tid];
-            __syncthreads();
-        }
-
-        // 6. Compact. Writes land in [written, written + limit), and
-        //    written + limit <= base + limit, so they never reach the next
-        //    window that still has to be read.
-        if (tid < limit && emit[tid] != 0U) {
-            const std::uint32_t slot = static_cast<std::uint32_t>(sum_a[tid]) - emit[tid];
-            symbols[written + slot] = (selected[tid] != 0U) ? merged : values[tid];
-        }
-        __syncthreads();
-
-        const std::uint16_t total = (limit > 0) ? sum_a[limit - 1] : 0U;
-        written += total;
-        if (limit > 0) carry = selected[limit - 1];
+        scan_a[tid] = scan_b[tid];
         __syncthreads();
     }
 
-    if (tid == 0) *out_count = written;
+    if (tid == 0) {
+        const std::int32_t anchor = scan_a[limit - 1];
+        last_anchor[blockIdx.x] =
+            (anchor >= 0)
+                ? static_cast<long long>(base + static_cast<std::size_t>(anchor))
+                : -1LL;
+    }
+}
+
+// Marks which positions start a merge, in absolute coordinates.
+__global__ void select_kernel(const std::uint8_t* __restrict__ matched,
+                              std::size_t count,
+                              const long long* __restrict__ carry_anchor,
+                              std::uint8_t* __restrict__ selected,
+                              std::uint32_t* __restrict__ selected_per_window,
+                              std::uint32_t* __restrict__ last_selected) {
+    __shared__ std::int32_t scan_a[kChunk];
+    __shared__ std::int32_t scan_b[kChunk];
+    __shared__ std::uint32_t local_count;
+
+    const std::size_t base = static_cast<std::size_t>(blockIdx.x) * kChunk;
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t index = base + static_cast<std::size_t>(tid);
+    const bool inside = index < count;
+    const std::size_t limit =
+        (count - base) < static_cast<std::size_t>(kChunk)
+            ? (count - base)
+            : static_cast<std::size_t>(kChunk);
+
+    if (tid == 0) local_count = 0U;
+    __syncthreads();
+
+    scan_a[tid] = (inside && matched[index] != 0U) ? -1 : tid;
+    __syncthreads();
+    for (int step = 1; step < kChunk; step <<= 1) {
+        const int source = tid - step;
+        const std::int32_t mine = scan_a[tid];
+        const std::int32_t other =
+            (source >= 0) ? scan_a[source] : static_cast<std::int32_t>(-1);
+        scan_b[tid] = (other > mine) ? other : mine;
+        __syncthreads();
+        scan_a[tid] = scan_b[tid];
+        __syncthreads();
+    }
+
+    std::uint8_t chosen = 0U;
+    if (inside && matched[index] != 0U) {
+        const std::int32_t local = scan_a[tid];
+        const long long anchor =
+            (local >= 0)
+                ? static_cast<long long>(base + static_cast<std::size_t>(local))
+                : carry_anchor[blockIdx.x];
+        const long long position = static_cast<long long>(index) - anchor - 1;
+        chosen = ((position & 1LL) == 0LL) ? 1U : 0U;
+    }
+    selected[index] = chosen;
+    __syncthreads();
+
+    if (chosen != 0U) atomicAdd(&local_count, 1U);
+    __syncthreads();
+    if (tid == 0) {
+        selected_per_window[blockIdx.x] = local_count;
+        last_selected[blockIdx.x] = selected[base + limit - 1];
+    }
+}
+
+// Compacts into a separate buffer, so windows cannot clobber each other.
+__global__ void compact_kernel(const std::uint32_t* __restrict__ source,
+                               std::size_t count,
+                               const std::uint8_t* __restrict__ selected,
+                               const std::size_t* __restrict__ window_offset,
+                               std::uint32_t merged,
+                               std::uint32_t* __restrict__ destination) {
+    __shared__ std::uint32_t values[kChunk];
+    __shared__ std::uint8_t emit[kChunk];
+    __shared__ std::uint16_t sum_a[kChunk];
+    __shared__ std::uint16_t sum_b[kChunk];
+
+    const std::size_t base = static_cast<std::size_t>(blockIdx.x) * kChunk;
+    const int tid = static_cast<int>(threadIdx.x);
+    const std::size_t index = base + static_cast<std::size_t>(tid);
+    const bool inside = index < count;
+
+    values[tid] = inside ? source[index] : 0U;
+    const std::uint8_t previous =
+        (index > 0) ? selected[index - 1] : static_cast<std::uint8_t>(0U);
+    emit[tid] = 1U - previous;
+    __syncthreads();
+
+    sum_a[tid] = static_cast<std::uint16_t>(emit[tid]);
+    __syncthreads();
+    for (int step = 1; step < kChunk; step <<= 1) {
+        const int source_index = tid - step;
+        const std::uint16_t mine = sum_a[tid];
+        const std::uint16_t other =
+            (source_index >= 0) ? sum_a[source_index] : static_cast<std::uint16_t>(0U);
+        sum_b[tid] = static_cast<std::uint16_t>(mine + other);
+        __syncthreads();
+        sum_a[tid] = sum_b[tid];
+        __syncthreads();
+    }
+
+    if (inside && emit[tid] != 0U) {
+        const std::size_t slot = window_offset[blockIdx.x] +
+                                 static_cast<std::size_t>(sum_a[tid] - 1U);
+        destination[slot] = (selected[index] != 0U) ? merged : values[tid];
+    }
+}
+
+int multiprocessor_count() {
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return 0;
+    return prop.multiProcessorCount;
 }
 
 }  // namespace
@@ -215,7 +282,11 @@ const char* gpu_training_device_name() noexcept {
     return name;
 }
 
-BpeTokenizer train_on_gpu(std::string_view text, std::size_t target_vocabulary) {
+BpeTokenizer train_on_gpu(std::string_view text, std::size_t target_vocabulary,
+                          GpuBpePhases* phases) {
+    const auto started = std::chrono::steady_clock::now();
+    if (phases != nullptr) *phases = GpuBpePhases{};
+
     if (text.empty()) {
         throw std::invalid_argument("BPE training text must not be empty");
     }
@@ -226,9 +297,18 @@ BpeTokenizer train_on_gpu(std::string_view text, std::size_t target_vocabulary) 
     if (!gpu_training_available()) {
         throw std::runtime_error("no CUDA device available for GPU BPE training");
     }
-    // Dense histogram is vocab^2 counters; beyond 4096 that exceeds 1 GB.
+    // Dense histogram is vocab^2 counters; beyond 4096 that exceeds 1 GB, so the
+    // CPU trainer keeps correctness instead of thrashing VRAM.
     if (target_vocabulary > 4096) {
-        return BpeTokenizer::train(text, target_vocabulary);
+        BpeTokenizer tokenizer = BpeTokenizer::train(text, target_vocabulary);
+        if (phases != nullptr) {
+            phases->total = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - started)
+                                .count();
+            phases->merges = static_cast<int>(tokenizer.merge_count());
+            phases->used_gpu = false;
+        }
+        return tokenizer;
     }
 
     const std::uint32_t vocabulary = static_cast<std::uint32_t>(target_vocabulary);
@@ -239,58 +319,200 @@ BpeTokenizer train_on_gpu(std::string_view text, std::size_t target_vocabulary) 
         host[i] = static_cast<std::uint32_t>(static_cast<unsigned char>(text[i]));
     }
 
-    std::uint32_t* symbols = nullptr;
+    const std::size_t initial_length = host.size();
+    const int initial_blocks =
+        static_cast<int>((initial_length + kChunk - 1) / kChunk);
+    const int sms = multiprocessor_count();
+
+    std::uint32_t* buffer_a = nullptr;
+    std::uint32_t* buffer_b = nullptr;
     std::uint32_t* histogram = nullptr;
+    std::uint8_t* matched = nullptr;
+    std::uint8_t* selected = nullptr;
     unsigned long long* best = nullptr;
-    std::size_t* device_count = nullptr;
-    check(cudaMalloc(&symbols, host.size() * sizeof(std::uint32_t)), "malloc symbols");
+    long long* last_anchor = nullptr;
+    long long* carry_anchor = nullptr;
+    std::uint32_t* selected_per_window = nullptr;
+    std::uint32_t* last_selected = nullptr;
+    std::size_t* window_offset = nullptr;
+
+    check(cudaMalloc(&buffer_a, initial_length * sizeof(std::uint32_t)), "malloc a");
+    check(cudaMalloc(&buffer_b, initial_length * sizeof(std::uint32_t)), "malloc b");
     check(cudaMalloc(&histogram, total_pairs * sizeof(std::uint32_t)), "malloc histogram");
+    check(cudaMalloc(&matched, initial_length), "malloc matched");
+    check(cudaMalloc(&selected, initial_length), "malloc selected");
     check(cudaMalloc(&best, sizeof(unsigned long long)), "malloc best");
-    check(cudaMalloc(&device_count, sizeof(std::size_t)), "malloc count");
-    check(cudaMemcpy(symbols, host.data(), host.size() * sizeof(std::uint32_t),
+    check(cudaMalloc(&last_anchor, initial_blocks * sizeof(long long)), "malloc anchors");
+    check(cudaMalloc(&carry_anchor, initial_blocks * sizeof(long long)), "malloc carry");
+    check(cudaMalloc(&selected_per_window, initial_blocks * sizeof(std::uint32_t)),
+          "malloc counts");
+    check(cudaMalloc(&last_selected, initial_blocks * sizeof(std::uint32_t)),
+          "malloc last");
+    check(cudaMalloc(&window_offset, initial_blocks * sizeof(std::size_t)),
+          "malloc offsets");
+    check(cudaMemcpy(buffer_a, host.data(), host.size() * sizeof(std::uint32_t),
                      cudaMemcpyHostToDevice),
           "copy symbols");
 
-    std::size_t length = host.size();
+    // e0..e7 bracket each phase on the default stream. cudaEventElapsedTime
+    // needs both events recorded, so the last one is synced before reading.
+    cudaEvent_t mark[7];
+    for (auto& event : mark) check(cudaEventCreate(&event), "event");
+
+    double counting = 0.0;
+    double anchoring = 0.0;
+    double selecting = 0.0;
+    double compacting = 0.0;
+    double bookkeeping = 0.0;
+
+    std::size_t length = initial_length;
+    int current = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> merges;
     merges.reserve(target_vocabulary - BpeTokenizer::byte_size);
 
+    std::vector<long long> host_anchor(initial_blocks);
+    std::vector<long long> host_carry(initial_blocks);
+    std::vector<std::uint32_t> host_counts(initial_blocks);
+    std::vector<std::uint32_t> host_last(initial_blocks);
+    std::vector<std::size_t> host_offset(initial_blocks);
+
+    auto elapsed = [&](int from, int to) {
+        float milliseconds = 0.0f;
+        check(cudaEventSynchronize(mark[to]), "sync");
+        check(cudaEventElapsedTime(&milliseconds, mark[from], mark[to]), "elapsed");
+        return static_cast<double>(milliseconds) / 1000.0;
+    };
+
     while (length > 1 &&
            BpeTokenizer::byte_size + merges.size() < target_vocabulary) {
+        const int blocks = static_cast<int>((length + kChunk - 1) / kChunk);
+
+        check(cudaEventRecord(mark[0]), "record");
         check(cudaMemsetAsync(histogram, 0, total_pairs * sizeof(std::uint32_t)),
               "clear histogram");
-        count_pairs_kernel<<<512, 256>>>(symbols, length, vocabulary, histogram);
+        count_pairs_kernel<<<kCountBlocks, 256>>>(current == 0 ? buffer_a : buffer_b,
+                                                  length, vocabulary, histogram);
         check(cudaGetLastError(), "count_pairs");
-
         check(cudaMemsetAsync(best, 0, sizeof(unsigned long long)), "clear best");
         argmax_kernel<<<256, kThreads>>>(histogram, total_pairs, best);
         check(cudaGetLastError(), "argmax");
-
         unsigned long long packed = 0;
         check(cudaMemcpy(&packed, best, sizeof(packed), cudaMemcpyDeviceToHost),
               "read best");
+        check(cudaEventRecord(mark[1]), "record");
+
         if (packed == 0ULL) break;
         if (static_cast<std::uint32_t>(packed >> 32) < 2U) break;
 
-        const std::uint32_t index =
-            ~static_cast<std::uint32_t>(packed & 0xffffffffULL);
+        const std::uint32_t index = ~static_cast<std::uint32_t>(packed & 0xffffffffULL);
         const std::uint32_t left = index / vocabulary;
         const std::uint32_t right = index % vocabulary;
         const std::uint32_t merged =
             static_cast<std::uint32_t>(BpeTokenizer::byte_size + merges.size());
         merges.emplace_back(left, right);
 
-        rewrite_kernel<<<1, kThreads>>>(symbols, length, left, right, merged,
-                                        device_count);
-        check(cudaGetLastError(), "rewrite");
-        check(cudaMemcpy(&length, device_count, sizeof(length), cudaMemcpyDeviceToHost),
-              "read length");
+        std::uint32_t* source = (current == 0) ? buffer_a : buffer_b;
+        std::uint32_t* destination = (current == 0) ? buffer_b : buffer_a;
+
+        anchor_kernel<<<blocks, kThreads>>>(source, length, left, right, matched,
+                                            last_anchor);
+        check(cudaGetLastError(), "anchor");
+        check(cudaEventRecord(mark[2]), "record");
+
+        check(cudaMemcpy(host_anchor.data(), last_anchor,
+                         static_cast<std::size_t>(blocks) * sizeof(long long),
+                         cudaMemcpyDeviceToHost),
+              "read anchors");
+        long long running = -1;
+        for (int w = 0; w < blocks; ++w) {
+            host_carry[w] = running;
+            if (host_anchor[w] >= 0) running = host_anchor[w];
+        }
+        check(cudaMemcpy(carry_anchor, host_carry.data(),
+                         static_cast<std::size_t>(blocks) * sizeof(long long),
+                         cudaMemcpyHostToDevice),
+              "write carry");
+        check(cudaEventRecord(mark[3]), "record");
+
+        select_kernel<<<blocks, kThreads>>>(matched, length, carry_anchor, selected,
+                                            selected_per_window, last_selected);
+        check(cudaGetLastError(), "select");
+        check(cudaEventRecord(mark[4]), "record");
+
+        check(cudaMemcpy(host_counts.data(), selected_per_window,
+                         static_cast<std::size_t>(blocks) * sizeof(std::uint32_t),
+                         cudaMemcpyDeviceToHost),
+              "read counts");
+        check(cudaMemcpy(host_last.data(), last_selected,
+                         static_cast<std::size_t>(blocks) * sizeof(std::uint32_t),
+                         cudaMemcpyDeviceToHost),
+              "read last");
+
+        std::size_t offset = 0;
+        std::uint32_t previous_selected = 0U;
+        for (int w = 0; w < blocks; ++w) {
+            const std::size_t base = static_cast<std::size_t>(w) * kChunk;
+            const std::size_t limit =
+                (length - base) < static_cast<std::size_t>(kChunk)
+                    ? (length - base)
+                    : static_cast<std::size_t>(kChunk);
+            const std::size_t emitted = limit -
+                                        static_cast<std::size_t>(previous_selected) -
+                                        static_cast<std::size_t>(host_counts[w]) +
+                                        static_cast<std::size_t>(host_last[w]);
+            host_offset[w] = offset;
+            offset += emitted;
+            previous_selected = host_last[w];
+        }
+        check(cudaMemcpy(window_offset, host_offset.data(),
+                         static_cast<std::size_t>(blocks) * sizeof(std::size_t),
+                         cudaMemcpyHostToDevice),
+              "write offsets");
+        check(cudaEventRecord(mark[5]), "record");
+
+        compact_kernel<<<blocks, kThreads>>>(source, length, selected, window_offset,
+                                             merged, destination);
+        check(cudaGetLastError(), "compact");
+        check(cudaEventRecord(mark[6]), "record");
+
+        counting += elapsed(0, 1);
+        anchoring += elapsed(1, 2);
+        selecting += elapsed(3, 4);
+        compacting += elapsed(5, 6);
+        bookkeeping += elapsed(2, 3) + elapsed(4, 5);
+
+        length = offset;
+        current = 1 - current;
     }
 
-    check(cudaFree(device_count), "free count");
-    check(cudaFree(best), "free best");
-    check(cudaFree(histogram), "free histogram");
-    check(cudaFree(symbols), "free symbols");
+    for (auto& event : mark) cudaEventDestroy(event);
+
+    check(cudaFree(window_offset), "free");
+    check(cudaFree(last_selected), "free");
+    check(cudaFree(selected_per_window), "free");
+    check(cudaFree(carry_anchor), "free");
+    check(cudaFree(last_anchor), "free");
+    check(cudaFree(best), "free");
+    check(cudaFree(selected), "free");
+    check(cudaFree(matched), "free");
+    check(cudaFree(histogram), "free");
+    check(cudaFree(buffer_b), "free");
+    check(cudaFree(buffer_a), "free");
+
+    if (phases != nullptr) {
+        phases->counting = counting;
+        phases->anchoring = anchoring;
+        phases->selecting = selecting;
+        phases->compacting = compacting;
+        phases->bookkeeping = bookkeeping;
+        phases->total = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                      started)
+                            .count();
+        phases->merges = static_cast<int>(merges.size());
+        phases->windows = initial_blocks;
+        phases->multiprocessors = sms;
+        phases->used_gpu = true;
+    }
 
     // Rebuild through the same text blob the CPU path emits so ranking, pieces
     // and round-trip behaviour are identical by construction.
