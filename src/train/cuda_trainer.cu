@@ -604,10 +604,9 @@ __global__ void attention_backward_kernel(
 // 95% of the step; with one lane per column the same loads coalesce into 128-byte
 // transactions.
 //
-// The two row-wise quantities the backward needs (the normalisation gradients) are
-// recomputed redundantly by every lane from shared memory. All lanes read the same
-// address, so the reads broadcast and the warp issues the same instruction count as a
-// single lane would, while a reduction tree would cost a barrier per element.
+// The head-wide normalisation is recomputed by every lane rather than reduced: all lanes
+// read the same address, so each term is one broadcast transaction for the whole warp and
+// a reduction tree would cost a barrier per element to save nothing.
 __global__ void deltanet_forward_kernel(float* out, float* history,
                                         const float* queries, const float* keys,
                                         const float* values, const float* gates,
@@ -636,17 +635,18 @@ __global__ void deltanet_forward_kernel(float* out, float* history,
         const int gate_row = row * heads + head;
 
         // Head-wide norm, recomputed by every lane. The reads are broadcasts: one
-        // transaction per term for the whole warp.
-        double squares_q = 0.0;
-        double squares_k = 0.0;
+        // transaction per term for the whole warp. Float, not double: the sum is 32 terms
+        // and the result only sets a scale.
+        float squares_q = 0.0F;
+        float squares_k = 0.0F;
         for (int d = 0; d < head_dim; ++d) {
             const float q = queries[base + d];
             const float k = keys[base + d];
-            squares_q += static_cast<double>(q) * q;
-            squares_k += static_cast<double>(k) * k;
+            squares_q += q * q;
+            squares_k += k * k;
         }
-        const float norm_q = static_cast<float>(sqrt(squares_q));
-        const float norm_k = static_cast<float>(sqrt(squares_k));
+        const float norm_q = sqrtf(squares_q);
+        const float norm_k = sqrtf(squares_k);
         const float scale_q = norm_q <= kDeltaEpsilon ? 1.0F / kDeltaEpsilon : 1.0F / norm_q;
         const float scale_k = norm_k <= kDeltaEpsilon ? 1.0F / kDeltaEpsilon : 1.0F / norm_k;
         normalized_q[dv] = queries[base + dv] * scale_q;
@@ -711,6 +711,9 @@ __global__ void deltanet_backward_kernel(
     float* dr = dy + head_dim;
     float* d_normalized_q = dr + head_dim;
     float* d_normalized_k = d_normalized_q + head_dim;
+    // Per-lane partials of the two gate scalars, reduced in place by the tree below.
+    float* gate_beta = d_normalized_k + head_dim;
+    float* gate_gamma = gate_beta + head_dim;
 
     for (int di = 0; di < head_dim; ++di) adjoint[di * pitch + dv] = 0.0F;
     __syncthreads();
@@ -729,16 +732,16 @@ __global__ void deltanet_backward_kernel(
         const float* previous_global =
             pos == 0 ? nullptr : history + (block_base + pos - 1) * state_size;
 
-        double squares_q = 0.0;
-        double squares_k = 0.0;
+        float squares_q = 0.0F;
+        float squares_k = 0.0F;
         for (int d = 0; d < head_dim; ++d) {
             const float q = queries[base + d];
             const float k = keys[base + d];
-            squares_q += static_cast<double>(q) * q;
-            squares_k += static_cast<double>(k) * k;
+            squares_q += q * q;
+            squares_k += k * k;
         }
-        const float norm_q = static_cast<float>(sqrt(squares_q));
-        const float norm_k = static_cast<float>(sqrt(squares_k));
+        const float norm_q = sqrtf(squares_q);
+        const float norm_k = sqrtf(squares_k);
         const float scale_q = norm_q <= kDeltaEpsilon ? 1.0F / kDeltaEpsilon : 1.0F / norm_q;
         const float scale_k = norm_k <= kDeltaEpsilon ? 1.0F / kDeltaEpsilon : 1.0F / norm_k;
         normalized_q[dv] = queries[base + dv] * scale_q;
@@ -789,31 +792,24 @@ __global__ void deltanet_backward_kernel(
         dr[dv] = beta_gate * total;
         __syncthreads();
 
-        // Row-wise gradients. Lane dv owns row dv for the vector products; the two
-        // scalars are computed once by lane 0. Making every lane recompute everything
-        // would be head_dim times more arithmetic for the same result.
-        if (dv == 0) {
-            double d_gamma = 0.0;
-            if (previous_global != nullptr) {
-                for (int di = 0; di < head_dim; ++di) {
-                    for (int d = 0; d < head_dim; ++d) {
-                        d_gamma += static_cast<double>(adjoint[di * pitch + d]) *
-                                   previous[di * pitch + d];
-                    }
-                }
-            }
-            double d_beta_value = 0.0;
+        // Row-wise gradients. Lane dv owns row dv for the two vector products, and holds
+        // exactly one column of each matrix, so the two scalars that used to be a
+        // head_dim^2 serial loop on lane 0 are one lane-local partial and a block
+        // reduction:
+        //
+        //   d_beta  = sum_{di,d} dS[di,d] k[di] r[d] = sum_d r[d] (sum_di dS[di,d] k[di])
+        //           = sum_d r[d] * total[d], and `total` is that inner sum, already
+        //             computed for dr.
+        //   d_gamma = sum_{di,d} dS[di,d] S_prev[di,d] = sum_d (column d dot product).
+        //
+        // The old shape issued 2 * head_dim^2 double FMAs predicated off in every lane
+        // but one, per position. At head_dim 32 that is 2048 serial iterations against
+        // 33 parallel ones.
+        const float beta_partial = residual[dv] * total;
+        float gamma_partial = 0.0F;
+        if (previous_global != nullptr) {
             for (int di = 0; di < head_dim; ++di) {
-                for (int d = 0; d < head_dim; ++d) {
-                    d_beta_value += static_cast<double>(adjoint[di * pitch + d]) *
-                                    normalized_k[di] * residual[d];
-                }
-            }
-            d_beta[gate_row] += static_cast<float>(d_beta_value) * beta_gate *
-                                (1.0F - beta_gate);
-            if (previous_global != nullptr) {
-                d_decay[gate_row] += static_cast<float>(d_gamma) * decay_gate *
-                                     (1.0F - decay_gate);
+                gamma_partial += adjoint[di * pitch + dv] * previous[di * pitch + dv];
             }
         }
         {
@@ -832,10 +828,35 @@ __global__ void deltanet_backward_kernel(
             d_normalized_q[dv] = sum_q;
             d_normalized_k[dv] = sum_k;
         }
+
+        // Reduce both partials with a doubling tree in shared memory: exact for any
+        // head_dim, and one barrier per level. A warp shuffle would be cheaper but only
+        // defined for a full warp, and the 1M geometry uses head_dim 16.
+        gate_beta[dv] = beta_partial;
+        gate_gamma[dv] = gamma_partial;
+        for (int stride = 1; stride < head_dim; stride <<= 1) {
+            __syncthreads();
+            if ((dv & (2 * stride - 1)) == 0 && dv + stride < head_dim) {
+                gate_beta[dv] += gate_beta[dv + stride];
+                gate_gamma[dv] += gate_gamma[dv + stride];
+            }
+        }
+        // Publishes the two scalars and d_normalized_q/k with one barrier.
         __syncthreads();
 
-        double dot_q = 0.0;
-        double dot_k = 0.0;
+        if (dv == 0) {
+            d_beta[gate_row] += gate_beta[0] * beta_gate * (1.0F - beta_gate);
+            if (previous_global != nullptr) {
+                d_decay[gate_row] +=
+                    gate_gamma[0] * decay_gate * (1.0F - decay_gate);
+            }
+        }
+
+        // These two dots are the same value in every lane, so the accumulation is float:
+        // a double accumulator on Pascal runs at 1/32 rate and this chain is on the
+        // critical path of every position.
+        float dot_q = 0.0F;
+        float dot_k = 0.0F;
         for (int d = 0; d < head_dim; ++d) {
             dot_q += d_normalized_q[d] * queries[base + d];
             dot_k += d_normalized_k[d] * keys[base + d];
@@ -843,14 +864,14 @@ __global__ void deltanet_backward_kernel(
         if (norm_q <= kDeltaEpsilon) {
             d_queries[base + dv] += d_normalized_q[dv] * (1.0F / kDeltaEpsilon);
         } else {
-            const float projection = static_cast<float>(dot_q) / (norm_q * norm_q);
+            const float projection = dot_q / (norm_q * norm_q);
             d_queries[base + dv] +=
                 (d_normalized_q[dv] - queries[base + dv] * projection) * (1.0F / norm_q);
         }
         if (norm_k <= kDeltaEpsilon) {
             d_keys[base + dv] += d_normalized_k[dv] * (1.0F / kDeltaEpsilon);
         } else {
-            const float projection = static_cast<float>(dot_k) / (norm_k * norm_k);
+            const float projection = dot_k / (norm_k * norm_k);
             d_keys[base + dv] +=
                 (d_normalized_k[dv] - keys[base + dv] * projection) * (1.0F / norm_k);
         }
@@ -1226,10 +1247,12 @@ CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.
 
     check(cudaSetDevice(0), "set device");
     // The DeltaNet backward keeps the adjoint and both staged states in dynamic shared
-    // memory: 3 * head_dim^2 + 7 * head_dim floats. At head_dim 64 that is 50 KiB, above
-    // the 48 KiB default, so the kernel needs the larger carve-out. Pascal allows 96 KiB.
+    // memory: 3 * head_dim * (head_dim + 1) + 9 * head_dim floats. At head_dim 64 that is
+    // 51 KiB, above the 48 KiB default, so the kernel needs the larger carve-out. Pascal
+    // allows 96 KiB.
     {
-        const std::size_t backward_shared = 3 * head_dim * (head_dim + 1) + 7 * head_dim;
+        const std::size_t backward_shared =
+            3 * head_dim * (head_dim + 1) + 9 * head_dim;
         if (backward_shared * sizeof(float) > 48ull * 1024ull) {
             check(cudaFuncSetAttribute(deltanet_backward_kernel,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -1284,6 +1307,23 @@ CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.
         }
     }
 
+    // A rented card is often not empty. A previous run can leave an orphaned context, or
+    // another tenant can hold the memory, and a bare cudaMalloc failure says nothing about
+    // which. Report what is actually free.
+    {
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        check(cudaMemGetInfo(&free_bytes, &total_bytes), "query device memory");
+        if (cfg.arena_bytes > free_bytes) {
+            throw std::runtime_error(
+                "arena needs " + std::to_string(cfg.arena_bytes >> 20) + " MiB but only " +
+                std::to_string(free_bytes >> 20) + " MiB of " +
+                std::to_string(total_bytes >> 20) +
+                " MiB is free; lower --arena-mb, or if nvidia-smi shows no process for that "
+                "memory the context is orphaned and `sudo fuser -k /dev/nvidia*` (or a reboot) "
+                "is needed to reclaim it");
+        }
+    }
     check(cudaMalloc(reinterpret_cast<void**>(&arena), cfg.arena_bytes), "malloc arena");
     arena_bytes = cfg.arena_bytes;
 
@@ -1776,7 +1816,7 @@ void CudaTrainer::Impl::backward() {
                     static_cast<int>(dwidth), static_cast<int>(hidden),
                     static_cast<int>(rows), 1.0F);
             const int shared_bytes =
-                static_cast<int>((3 * head_dim * (head_dim + 1) + 7 * head_dim) *
+                static_cast<int>((3 * head_dim * (head_dim + 1) + 9 * head_dim) *
                                  sizeof(float));
             deltanet_backward_kernel<<<static_cast<int>(batch * delta_heads),
                                        static_cast<int>(head_dim), shared_bytes>>>(
@@ -2027,6 +2067,15 @@ std::string CudaTrainer::device_name() {
            std::to_string(properties.minor) + ", " +
            std::to_string(properties.totalGlobalMem / (1024ull * 1024ull * 1024ull)) +
            " GiB, " + std::to_string(properties.multiProcessorCount) + " SMs)";
+}
+
+std::string CudaTrainer::memory_summary() {
+    if (!available()) return "none";
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return "unknown";
+    return std::to_string(free_bytes >> 20) + " MiB free of " +
+           std::to_string(total_bytes >> 20) + " MiB";
 }
 
 CudaTrainer::CudaTrainer(const CudaTrainConfig& config)

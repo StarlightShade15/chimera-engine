@@ -300,6 +300,8 @@ int main(int argc, char** argv) {
 
         std::cout << "Chimera GPU trainer\n";
         std::cout << "  device              : " << chimera::train::CudaTrainer::device_name() << '\n';
+        std::cout << "  device memory       : " << chimera::train::CudaTrainer::memory_summary()
+                  << '\n';
         std::cout << "  model configuration : " << options.model_path << '\n';
 
         chimera::train::CudaTrainer gpu(device_config);

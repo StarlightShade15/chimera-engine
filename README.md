@@ -253,8 +253,13 @@ cmake --build build-gpu -j4
 ```
 
 The run prints per-phase timings (forward, backward, optimizer) and tokens/s every ten steps.
-The per-`(batch, head)` DeltaNet recurrence is the part that will not scale with batch size, so
-its share of the step time is the first thing to read off those numbers.
+`--profile` adds a per-section device split for the same step.
+
+Stop a run with Ctrl-C, never Ctrl-Z: Ctrl-Z suspends the process instead of ending it, and a
+suspended process keeps its whole CUDA context allocated. `nvidia-smi` then shows the card full
+with no process listed under it and 0% utilisation, and the next run fails to allocate. If that
+happens, `jobs -l` in the shell that suspended it and `kill %1`, or `sudo pkill -9
+chimera_gpu_train`; the memory is back as soon as the process is gone.
 
 `--check` runs the CPU autograd tape and the device path from identical weights on the same
 batch, then compares the loss and every parameter gradient. The verdict is `PASS` when the loss
@@ -287,8 +292,11 @@ relative -- the size of FP32 accumulation-order noise, and none of them on the l
 
 Fidelity details that are easy to get silently wrong, and are therefore explicit:
 
-* all arithmetic is FP32, including the double accumulators the CPU path uses for norms and the
-  DeltaNet gate reductions;
+* the CPU tape accumulates norms and the DeltaNet gate reductions in `double`; the device
+  path accumulated them in `double` too until the profile showed those chains on the critical
+  path, where Pascal runs FP64 at 1/32 rate. They are `float` on the device now, and `--check`
+  is what bounds the difference: the gate reductions are 32- and 1024-term sums whose relative
+  error stays far under the 2e-3 verdict threshold. Everything else is FP32 on both sides;
 * the DeltaNet state keeps the CPU `[di * head_dim + dv]` layout and the same reverse adjoint,
   recomputing the previous state from the saved history;
 * the GQA position set is the same sorted, de-duplicated window plus historical blocks;
@@ -311,6 +319,15 @@ Documented limits:
   the whole warp on one bank when `head_dim` is a multiple of 32. At `head_dim` 64 that
   is 50 KiB of dynamic shared, above the 48 KiB default, so the trainer opts in with
   `cudaFuncSetAttribute` and reports the failure if the device refuses;
+* the two DeltaNet gate scalars (`d_beta`, `d_decay`) are sums over the whole
+  `head_dim x head_dim` state block. Each lane holds one column, so they are completed with a
+  doubling tree in shared memory -- one barrier per level -- rather than the `head_dim^2`
+  serial loop on lane 0 that the first correct version used. That loop was issued by the whole
+  warp and predicated off in every lane but one: 2,048 iterations per position at `head_dim`
+  32. A warp shuffle would be cheaper still, but it is only defined for a full warp and the
+  1M geometry runs `head_dim` 16;
+* `head_dim` is capped at 64 because the per-row scratch vectors are fixed 64-wide. The
+  shipped geometries run 16 (1M), 32 (6M) and 64 (600M);
 * the DeltaNet adjoint needs every intermediate state, i.e.
   `batch * heads * sequence * head_dim^2` floats per DeltaNet layer. At 6M with batch 8
   and sequence 128 that is 32 MiB per DeltaNet layer (160 MiB across the five of them);

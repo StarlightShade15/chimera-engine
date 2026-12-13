@@ -85,6 +85,9 @@ public:
 
     [[nodiscard]] static bool available() noexcept;
     [[nodiscard]] static std::string device_name();
+    // "N MiB free of M MiB", straight from the driver. On a rented card this is the first
+    // thing to look at when an allocation fails.
+    [[nodiscard]] static std::string memory_summary();
 
     [[nodiscard]] const model::ChimeraConfig& config() const noexcept;
     [[nodiscard]] std::uint64_t parameter_count() const noexcept;
