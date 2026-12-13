@@ -82,6 +82,7 @@ if(CHIMERA_ENABLE_CUDA)
         src/backend/cuda/blas.cu
         src/backend/cuda/elementwise.cu
         src/data/bpe_cuda.cu
+        src/train/cuda_trainer.cu
     )
     target_include_directories(chimera_cuda PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -96,4 +97,7 @@ if(CHIMERA_ENABLE_CUDA)
 
     add_executable(chimera_bpe_gpu tools/chimera_bpe_gpu.cpp)
     target_link_libraries(chimera_bpe_gpu PRIVATE chimera_cuda)
+
+    add_executable(chimera_gpu_train tools/chimera_gpu_train.cpp)
+    target_link_libraries(chimera_gpu_train PRIVATE chimera_cuda)
 endif()

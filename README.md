@@ -221,9 +221,56 @@ tensor cores      : no
 measures 7.83 GFLOP/s single-threaded and 37.3 GFLOP/s with its thread pool on the development
 laptop, so the GPU matmul path is ~165x the parallel CPU path and ~780x the single-thread path.
 
-**This does not make training faster yet.** `Tensor` is still `enum class Device { CPU }` with no
-device dispatch, so `chimera_train` remains a pure CPU program. These kernels are the foundation;
-routing model ops to them is the next milestone.
+### GPU training: `chimera_gpu_train`
+
+`src/train/cuda_trainer.cu` is a complete device training path: parameters, gradients, AdamW
+state and every activation stay on the card. A step uploads token ids and targets, downloads one
+loss value and one gradient-norm scalar, and nothing else.
+
+It is a second implementation of the same maths, not a device backend for the CPU autograd tape.
+The tape is a closure graph over host tensors; making it device-aware would mean rewriting all
+307 raw-access sites. A duplicated path that can be diffed against the tape is the smaller risk,
+which is why `--check` exists and why it is the gate:
+
+```sh
+# One step, both paths, identical weights: must print PASS before any training.
+./build-gpu/chimera_gpu_train --model configs/chimera-6m.json \
+    --data /workspace/stories.txt --batch 2 --sequence 32 --check
+
+# Train. Defaults are the 6M geometry, batch 2, sequence 32, 50 steps.
+./build-gpu/chimera_gpu_train --model configs/chimera-6m.json \
+    --data /workspace/stories.txt --batch 8 --sequence 128 \
+    --steps 20000 --checkpoint run.ckpt --checkpoint-every 500
+```
+
+`--check` runs the CPU autograd tape and the device path from identical weights on the same
+batch, then compares the loss and every parameter gradient. The verdict is `PASS` when the loss
+relative error is below 2e-3 and each tensor is either within 2e-3 relative or 1e-4 absolute;
+FP32 summation order differs between the two, so exact equality is not the bar.
+
+Fidelity details that are easy to get silently wrong, and are therefore explicit:
+
+* all arithmetic is FP32, including the double accumulators the CPU path uses for norms and the
+  DeltaNet gate reductions;
+* the DeltaNet state keeps the CPU `[di * head_dim + dv]` layout and the same reverse adjoint,
+  recomputing the previous state from the saved history;
+* the GQA position set is the same sorted, de-duplicated window plus historical blocks;
+* the Engram row mapping calls `model::EngramMemory::hash_ngram` itself, so it cannot drift.
+
+Documented limits:
+
+* the DeltaNet forward and backward run one thread per `(batch, head)`; the 64-wide state
+  recurrence is sequential over positions, so there is no cross-position parallelism to exploit.
+  This is the mapping that reproduces the CPU recursion term for term;
+* the DeltaNet adjoint needs every intermediate state, i.e.
+  `batch * heads * sequence * head_dim^2` floats per DeltaNet layer. At 6M with batch 2 and
+  sequence 64 that is 4 MiB per DeltaNet layer (20 MiB across the five of them); at 600M with
+  batch 2 and sequence 32 it is 40 MiB per DeltaNet layer (720 MiB across eighteen);
+* `head_dim` above 64 is rejected, because the per-row vectors live in fixed 64-wide arrays;
+* the arena holds every activation and both backward scratch regions. The 600M geometry needs
+  about 1.25 GiB at batch 2 x sequence 64 before the backward scratch, so the default 1 GiB
+  arena is not enough for 600M at that size; `--arena-mb` reports the exact shortfall and the
+  trainer refuses to run rather than silently spilling to the host.
 ### GPU BPE: measured
 
 `chimera_bpe_gpu --verify` trains the same corpus on both paths and diffs the tokenizer blobs
