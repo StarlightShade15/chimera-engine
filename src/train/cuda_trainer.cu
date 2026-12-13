@@ -595,80 +595,90 @@ __global__ void attention_backward_kernel(
     }
 }
 
-// DeltaNet. One thread per (batch, head): the recurrence is sequential over positions
-// and the CPU reference interleaves the state update with the output read, so this is
-// the mapping that reproduces it term for term.
+// DeltaNet. One block per (batch, head) and one thread per state column.
+//
+// The state columns are independent: every per-position matvec is S^T x, whose output
+// element for column dv touches only column dv of the state. So the recurrence needs no
+// cross-thread exchange. A single thread per block made every one of those state loads a
+// separate memory round trip with no other warps to hide it, which is why this kernel was
+// 95% of the step; with one lane per column the same loads coalesce into 128-byte
+// transactions.
+//
+// The two row-wise quantities the backward needs (the normalisation gradients) are
+// recomputed redundantly by every lane from shared memory. All lanes read the same
+// address, so the reads broadcast and the warp issues the same instruction count as a
+// single lane would, while a reduction tree would cost a barrier per element.
 __global__ void deltanet_forward_kernel(float* out, float* history,
                                         const float* queries, const float* keys,
                                         const float* values, const float* gates,
                                         const float* beta_raw, const float* decay_raw,
                                         int batch, int sequence, int heads, int head_dim,
-                                        std::size_t state_size, const int* lengths,
-                                        bool store_history) {
+                                        const int* lengths, bool store_history) {
     const int b = blockIdx.x / heads;
     const int head = blockIdx.x - b * heads;
     const int length = lengths[b];
-    if (length == 0 || threadIdx.x != 0) return;
+    if (length == 0) return;
+    const int dv = threadIdx.x;
+    const int state_size = head_dim * head_dim;
 
     extern __shared__ float shared[];
     float* state = shared;
     float* normalized_q = state + state_size;
     float* normalized_k = normalized_q + head_dim;
-    float* prediction = normalized_k + head_dim;
+
+    for (int i = dv; i < state_size; i += head_dim) state[i] = 0.0F;
+    __syncthreads();
 
     const int width = heads * head_dim;
-    for (std::size_t i = 0; i < state_size; ++i) state[i] = 0.0F;
-
     for (int pos = 0; pos < length; ++pos) {
         const int row = b * sequence + pos;
         const int base = row * width + head * head_dim;
         const int gate_row = row * heads + head;
 
+        // Head-wide norm, recomputed by every lane. The reads are broadcasts: one
+        // transaction per term for the whole warp.
         double squares_q = 0.0;
         double squares_k = 0.0;
         for (int d = 0; d < head_dim; ++d) {
-            squares_q += static_cast<double>(queries[base + d]) * queries[base + d];
-            squares_k += static_cast<double>(keys[base + d]) * keys[base + d];
+            const float q = queries[base + d];
+            const float k = keys[base + d];
+            squares_q += static_cast<double>(q) * q;
+            squares_k += static_cast<double>(k) * k;
         }
         const float norm_q = static_cast<float>(sqrt(squares_q));
         const float norm_k = static_cast<float>(sqrt(squares_k));
         const float scale_q = norm_q <= kDeltaEpsilon ? 1.0F / kDeltaEpsilon : 1.0F / norm_q;
         const float scale_k = norm_k <= kDeltaEpsilon ? 1.0F / kDeltaEpsilon : 1.0F / norm_k;
-        for (int d = 0; d < head_dim; ++d) {
-            normalized_q[d] = queries[base + d] * scale_q;
-            normalized_k[d] = keys[base + d] * scale_k;
-        }
+        normalized_q[dv] = queries[base + dv] * scale_q;
+        normalized_k[dv] = keys[base + dv] * scale_k;
+        __syncthreads();
 
         const float beta_gate = dsigmoid(beta_raw[gate_row]);
         const float decay_gate = dsigmoid(decay_raw[gate_row]);
 
-        for (int dv = 0; dv < head_dim; ++dv) {
-            float total = 0.0F;
-            for (int di = 0; di < head_dim; ++di) {
-                total += normalized_k[di] * state[di * head_dim + dv];
-            }
-            prediction[dv] = total;
-        }
+        float prediction = 0.0F;
         for (int di = 0; di < head_dim; ++di) {
-            const float write = beta_gate * normalized_k[di];
-            for (int dv = 0; dv < head_dim; ++dv) {
-                float& recurrent = state[di * head_dim + dv];
-                recurrent = decay_gate * recurrent +
-                            write * (values[base + dv] - prediction[dv]);
-            }
+            prediction += normalized_k[di] * state[di * head_dim + dv];
         }
-        for (int dv = 0; dv < head_dim; ++dv) {
-            float result = 0.0F;
-            for (int di = 0; di < head_dim; ++di) {
-                result += normalized_q[di] * state[di * head_dim + dv];
-            }
-            out[base + dv] = dsilu(gates[base + dv]) * result;
+        const float correction = beta_gate * (values[base + dv] - prediction);
+        for (int di = 0; di < head_dim; ++di) {
+            float& recurrent = state[di * head_dim + dv];
+            recurrent = decay_gate * recurrent + normalized_k[di] * correction;
         }
+        float result = 0.0F;
+        for (int di = 0; di < head_dim; ++di) {
+            result += normalized_q[di] * state[di * head_dim + dv];
+        }
+        out[base + dv] = dsilu(gates[base + dv]) * result;
         if (store_history) {
             float* slot = history +
                 ((static_cast<std::size_t>(b) * heads + head) * sequence + pos) * state_size;
-            for (std::size_t i = 0; i < state_size; ++i) slot[i] = state[i];
+            for (int di = 0; di < head_dim; ++di) {
+                slot[di * head_dim + dv] = state[di * head_dim + dv];
+            }
         }
+        // The next position overwrites the normalised pair; nobody may still be reading it.
+        __syncthreads();
     }
 }
 
@@ -677,172 +687,182 @@ __global__ void deltanet_backward_kernel(
     float* d_decay, const float* d_out, const float* history, const float* queries,
     const float* keys, const float* values, const float* gates, const float* beta_raw,
     const float* decay_raw, int batch, int sequence, int heads, int head_dim,
-    std::size_t state_size, const int* lengths) {
+    const int* lengths) {
     const int b = blockIdx.x / heads;
     const int head = blockIdx.x - b * heads;
     const int length = lengths[b];
-    if (length == 0 || threadIdx.x != 0) return;
+    if (length == 0) return;
+    const int dv = threadIdx.x;
+    const int state_size = head_dim * head_dim;
+    // Padded row pitch. The state is read two ways: lane dv walks a column, and lane dv
+    // reads row dv. With pitch == head_dim the second pattern puts every lane on one bank
+    // when head_dim is a multiple of 32, serialising it; the +1 offset makes both
+    // conflict free.
+    const int pitch = head_dim + 1;
 
     extern __shared__ float shared[];
-    float* adjoint = shared;
-    float* normalized_q = adjoint + state_size;
+    float* adjoint = shared;                        // this lane's column of dS
+    float* current = adjoint + head_dim * pitch;
+    float* previous = current + head_dim * pitch;
+    float* normalized_q = previous + head_dim * pitch;
     float* normalized_k = normalized_q + head_dim;
     float* residual = normalized_k + head_dim;
     float* dy = residual + head_dim;
-    float* next_adjoint = dy + head_dim;
+    float* dr = dy + head_dim;
+    float* d_normalized_q = dr + head_dim;
+    float* d_normalized_k = d_normalized_q + head_dim;
+
+    for (int di = 0; di < head_dim; ++di) adjoint[di * pitch + dv] = 0.0F;
+    __syncthreads();
 
     const int width = heads * head_dim;
-    for (std::size_t i = 0; i < state_size; ++i) adjoint[i] = 0.0F;
-
     for (int pos = length - 1; pos >= 0; --pos) {
         const int row = b * sequence + pos;
         const int base = row * width + head * head_dim;
         const int gate_row = row * heads + head;
         const float beta_gate = dsigmoid(beta_raw[gate_row]);
         const float decay_gate = dsigmoid(decay_raw[gate_row]);
-        const float* current = history +
-            ((static_cast<std::size_t>(b) * heads + head) * sequence + pos) * state_size;
-        const float* previous =
-            pos == 0 ? nullptr
-                     : history + ((static_cast<std::size_t>(b) * heads + head) * sequence +
-                                  (pos - 1)) * state_size;
+
+        const std::size_t block_base =
+            (static_cast<std::size_t>(b) * heads + head) * sequence;
+        const float* current_global = history + (block_base + pos) * state_size;
+        const float* previous_global =
+            pos == 0 ? nullptr : history + (block_base + pos - 1) * state_size;
 
         double squares_q = 0.0;
         double squares_k = 0.0;
         for (int d = 0; d < head_dim; ++d) {
-            squares_q += static_cast<double>(queries[base + d]) * queries[base + d];
-            squares_k += static_cast<double>(keys[base + d]) * keys[base + d];
+            const float q = queries[base + d];
+            const float k = keys[base + d];
+            squares_q += static_cast<double>(q) * q;
+            squares_k += static_cast<double>(k) * k;
         }
         const float norm_q = static_cast<float>(sqrt(squares_q));
         const float norm_k = static_cast<float>(sqrt(squares_k));
         const float scale_q = norm_q <= kDeltaEpsilon ? 1.0F / kDeltaEpsilon : 1.0F / norm_q;
         const float scale_k = norm_k <= kDeltaEpsilon ? 1.0F / kDeltaEpsilon : 1.0F / norm_k;
-        for (int d = 0; d < head_dim; ++d) {
-            normalized_q[d] = queries[base + d] * scale_q;
-            normalized_k[d] = keys[base + d] * scale_k;
+        normalized_q[dv] = queries[base + dv] * scale_q;
+        normalized_k[dv] = keys[base + dv] * scale_k;
+
+        // Stage both states in shared: the row-wise products below then read them without
+        // touching global memory again, which is what made the one-thread version slow.
+#pragma unroll 8
+        for (int di = 0; di < head_dim; ++di) {
+            current[di * pitch + dv] = current_global[di * head_dim + dv];
+        }
+        if (previous_global != nullptr) {
+#pragma unroll 8
+            for (int di = 0; di < head_dim; ++di) {
+                previous[di * pitch + dv] = previous_global[di * head_dim + dv];
+            }
+        }
+        __syncthreads();
+
+        float prediction = 0.0F;
+        if (previous_global != nullptr) {
+            for (int di = 0; di < head_dim; ++di) {
+                prediction += normalized_k[di] * previous[di * pitch + dv];
+            }
+        }
+        residual[dv] = values[base + dv] - prediction;
+
+        float result = 0.0F;
+        for (int di = 0; di < head_dim; ++di) {
+            result += normalized_q[di] * current[di * pitch + dv];
+        }
+        const float upstream = d_out[base + dv];
+        const float gate_value = gates[base + dv];
+        const float gate_probability = dsigmoid(gate_value);
+        dy[dv] = upstream * dsilu(gate_value);
+        d_gates[base + dv] += upstream * result *
+                              (gate_probability +
+                               gate_value * gate_probability * (1.0F - gate_probability));
+
+        for (int di = 0; di < head_dim; ++di) {
+            adjoint[di * pitch + dv] += normalized_q[di] * dy[dv];
         }
 
-        for (int dv = 0; dv < head_dim; ++dv) {
-            float prediction = 0.0F;
-            if (previous != nullptr) {
+        float total = 0.0F;
+        for (int di = 0; di < head_dim; ++di) {
+            total += adjoint[di * pitch + dv] * normalized_k[di];
+        }
+        dr[dv] = beta_gate * total;
+        __syncthreads();
+
+        // Row-wise gradients. Lane dv owns row dv for the vector products; the two
+        // scalars are computed once by lane 0. Making every lane recompute everything
+        // would be head_dim times more arithmetic for the same result.
+        if (dv == 0) {
+            double d_gamma = 0.0;
+            if (previous_global != nullptr) {
                 for (int di = 0; di < head_dim; ++di) {
-                    prediction += normalized_k[di] * previous[di * head_dim + dv];
+                    for (int d = 0; d < head_dim; ++d) {
+                        d_gamma += static_cast<double>(adjoint[di * pitch + d]) *
+                                   previous[di * pitch + d];
+                    }
                 }
             }
-            residual[dv] = values[base + dv] - prediction;
-            float result = 0.0F;
+            double d_beta_value = 0.0;
             for (int di = 0; di < head_dim; ++di) {
-                result += normalized_q[di] * current[di * head_dim + dv];
+                for (int d = 0; d < head_dim; ++d) {
+                    d_beta_value += static_cast<double>(adjoint[di * pitch + d]) *
+                                    normalized_k[di] * residual[d];
+                }
             }
-            const float upstream = d_out[base + dv];
-            const float gate_value = gates[base + dv];
-            const float gate_probability = dsigmoid(gate_value);
-            dy[dv] = upstream * dsilu(gate_value);
-            d_gates[base + dv] += upstream * result *
-                                  (gate_probability +
-                                   gate_value * gate_probability * (1.0F - gate_probability));
-        }
-
-        for (int di = 0; di < head_dim; ++di) {
-            for (int dv = 0; dv < head_dim; ++dv) {
-                adjoint[di * head_dim + dv] += normalized_q[di] * dy[dv];
+            d_beta[gate_row] += static_cast<float>(d_beta_value) * beta_gate *
+                                (1.0F - beta_gate);
+            if (previous_global != nullptr) {
+                d_decay[gate_row] += static_cast<float>(d_gamma) * decay_gate *
+                                     (1.0F - decay_gate);
             }
-        }
-
-        float d_normalized_q[64];
-        for (int di = 0; di < head_dim; ++di) {
-            float total = 0.0F;
-            for (int dv = 0; dv < head_dim; ++dv) {
-                total += current[di * head_dim + dv] * dy[dv];
-            }
-            d_normalized_q[di] = total;
         }
         {
-            const float* raw = queries + base;
-            float d_raw[64];
-            if (norm_q <= kDeltaEpsilon) {
+            float sum_q = 0.0F;
+            float sum_residual = 0.0F;
+            for (int d = 0; d < head_dim; ++d) {
+                sum_q += current[dv * pitch + d] * dy[d];
+                sum_residual += adjoint[dv * pitch + d] * residual[d];
+            }
+            float sum_k = sum_residual * beta_gate;
+            if (previous_global != nullptr) {
                 for (int d = 0; d < head_dim; ++d) {
-                    d_raw[d] = d_normalized_q[d] * (1.0F / kDeltaEpsilon);
-                }
-            } else {
-                double dot = 0.0;
-                for (int d = 0; d < head_dim; ++d) dot += d_normalized_q[d] * raw[d];
-                const float projection = static_cast<float>(dot) / (norm_q * norm_q);
-                for (int d = 0; d < head_dim; ++d) {
-                    d_raw[d] = (d_normalized_q[d] - raw[d] * projection) * (1.0F / norm_q);
+                    sum_k -= previous[dv * pitch + d] * dr[d];
                 }
             }
-            for (int d = 0; d < head_dim; ++d) d_queries[base + d] += d_raw[d];
+            d_normalized_q[dv] = sum_q;
+            d_normalized_k[dv] = sum_k;
         }
+        __syncthreads();
 
-        double d_gamma = 0.0;
-        if (previous != nullptr) {
-            for (std::size_t i = 0; i < state_size; ++i) {
-                d_gamma += static_cast<double>(adjoint[i]) * previous[i];
-            }
+        double dot_q = 0.0;
+        double dot_k = 0.0;
+        for (int d = 0; d < head_dim; ++d) {
+            dot_q += d_normalized_q[d] * queries[base + d];
+            dot_k += d_normalized_k[d] * keys[base + d];
         }
-        double d_beta_value = 0.0;
-        for (int di = 0; di < head_dim; ++di) {
-            for (int dv = 0; dv < head_dim; ++dv) {
-                d_beta_value += static_cast<double>(adjoint[di * head_dim + dv]) *
-                                normalized_k[di] * residual[dv];
-            }
+        if (norm_q <= kDeltaEpsilon) {
+            d_queries[base + dv] += d_normalized_q[dv] * (1.0F / kDeltaEpsilon);
+        } else {
+            const float projection = static_cast<float>(dot_q) / (norm_q * norm_q);
+            d_queries[base + dv] +=
+                (d_normalized_q[dv] - queries[base + dv] * projection) * (1.0F / norm_q);
         }
-        float dr[64];
-        for (int dv = 0; dv < head_dim; ++dv) {
-            float total = 0.0F;
-            for (int di = 0; di < head_dim; ++di) {
-                total += adjoint[di * head_dim + dv] * normalized_k[di];
-            }
-            dr[dv] = beta_gate * total;
+        if (norm_k <= kDeltaEpsilon) {
+            d_keys[base + dv] += d_normalized_k[dv] * (1.0F / kDeltaEpsilon);
+        } else {
+            const float projection = static_cast<float>(dot_k) / (norm_k * norm_k);
+            d_keys[base + dv] +=
+                (d_normalized_k[dv] - keys[base + dv] * projection) * (1.0F / norm_k);
         }
-        float d_normalized_k[64];
-        for (int di = 0; di < head_dim; ++di) {
-            float total = 0.0F;
-            for (int dv = 0; dv < head_dim; ++dv) {
-                total += adjoint[di * head_dim + dv] * residual[dv];
-            }
-            total *= beta_gate;
-            if (previous != nullptr) {
-                for (int dv = 0; dv < head_dim; ++dv) {
-                    total -= previous[di * head_dim + dv] * dr[dv];
-                }
-            }
-            d_normalized_k[di] = total;
-        }
-        {
-            const float* raw = keys + base;
-            float d_raw[64];
-            if (norm_k <= kDeltaEpsilon) {
-                for (int d = 0; d < head_dim; ++d) {
-                    d_raw[d] = d_normalized_k[d] * (1.0F / kDeltaEpsilon);
-                }
-            } else {
-                double dot = 0.0;
-                for (int d = 0; d < head_dim; ++d) dot += d_normalized_k[d] * raw[d];
-                const float projection = static_cast<float>(dot) / (norm_k * norm_k);
-                for (int d = 0; d < head_dim; ++d) {
-                    d_raw[d] = (d_normalized_k[d] - raw[d] * projection) * (1.0F / norm_k);
-                }
-            }
-            for (int d = 0; d < head_dim; ++d) d_keys[base + d] += d_raw[d];
-        }
-        for (int dv = 0; dv < head_dim; ++dv) d_values[base + dv] += dr[dv];
+        d_values[base + dv] += dr[dv];
 
         for (int di = 0; di < head_dim; ++di) {
-            for (int dv = 0; dv < head_dim; ++dv) {
-                next_adjoint[di * head_dim + dv] =
-                    decay_gate * adjoint[di * head_dim + dv] -
-                    normalized_k[di] * dr[dv];
-            }
+            adjoint[di * pitch + dv] =
+                decay_gate * adjoint[di * pitch + dv] - normalized_k[di] * dr[dv];
         }
-        for (std::size_t i = 0; i < state_size; ++i) adjoint[i] = next_adjoint[i];
-
-        d_beta[gate_row] += static_cast<float>(d_beta_value) * beta_gate * (1.0F - beta_gate);
-        d_decay[gate_row] += static_cast<float>(d_gamma) * decay_gate * (1.0F - decay_gate);
+        __syncthreads();
     }
 }
-
 __global__ void controller_forward_kernel(float* out, float* scores,
                                           const float* normalized, const float* scorer,
                                           const float* slopes, const float* base,
@@ -1205,6 +1225,18 @@ CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.
     historical_count = static_cast<int>(mc.historical_attention_blocks.size());
 
     check(cudaSetDevice(0), "set device");
+    // The DeltaNet backward keeps the adjoint and both staged states in dynamic shared
+    // memory: 3 * head_dim^2 + 7 * head_dim floats. At head_dim 64 that is 50 KiB, above
+    // the 48 KiB default, so the kernel needs the larger carve-out. Pascal allows 96 KiB.
+    {
+        const std::size_t backward_shared = 3 * head_dim * (head_dim + 1) + 7 * head_dim;
+        if (backward_shared * sizeof(float) > 48ull * 1024ull) {
+            check(cudaFuncSetAttribute(deltanet_backward_kernel,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       static_cast<int>(backward_shared * sizeof(float))),
+                  "reserve DeltaNet backward shared memory");
+        }
+    }
     const std::size_t per_position = mc.local_attention_window +
                                      mc.historical_attention_blocks.size() *
                                          mc.historical_block_size;
@@ -1529,13 +1561,13 @@ void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
             const std::size_t history_floats = batch * delta_heads * sequence * state_size;
             s.history = alloc(history_floats);
             s.mixed_input = alloc0(rows * dwidth);
-            const int shared_bytes = static_cast<int>((state_size + 3 * head_dim) *
-                                                      sizeof(float));
-            deltanet_forward_kernel<<<static_cast<int>(batch * delta_heads), 1,
-                                      shared_bytes>>>(
+            const int shared_bytes =
+                static_cast<int>((state_size + 2 * head_dim) * sizeof(float));
+            deltanet_forward_kernel<<<static_cast<int>(batch * delta_heads),
+                                      static_cast<int>(head_dim), shared_bytes>>>(
                 s.mixed_input, s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
                 static_cast<int>(batch), static_cast<int>(sequence),
-                static_cast<int>(delta_heads), static_cast<int>(head_dim), state_size,
+                static_cast<int>(delta_heads), static_cast<int>(head_dim),
                 lengths, true);
             s.mixed = alloc(rows * hidden);
             gemm_nn(s.mixed_input, param(prefix + "deltanet.o").value, s.mixed,
@@ -1745,13 +1777,14 @@ void CudaTrainer::Impl::backward() {
                     static_cast<int>(dwidth), static_cast<int>(hidden),
                     static_cast<int>(rows), 1.0F);
             const int shared_bytes =
-                static_cast<int>((2 * state_size + 4 * head_dim) * sizeof(float));
-            deltanet_backward_kernel<<<static_cast<int>(batch * delta_heads), 1,
-                                       shared_bytes>>>(
+                static_cast<int>((3 * head_dim * (head_dim + 1) + 7 * head_dim) *
+                                 sizeof(float));
+            deltanet_backward_kernel<<<static_cast<int>(batch * delta_heads),
+                                       static_cast<int>(head_dim), shared_bytes>>>(
                 g.d_cq, g.d_ck, g.d_cv, g.d_zp, g.d_betap, g.d_decayp, g.d_mixed_input,
                 s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
                 static_cast<int>(batch), static_cast<int>(sequence),
-                static_cast<int>(delta_heads), static_cast<int>(head_dim), state_size,
+                static_cast<int>(delta_heads), static_cast<int>(head_dim),
                 lengths);
             zero(g.d_qp, rows * dwidth);
             zero(g.d_kp, rows * dwidth);

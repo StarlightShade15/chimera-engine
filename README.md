@@ -299,13 +299,23 @@ Fidelity details that are easy to get silently wrong, and are therefore explicit
 
 Documented limits:
 
-* the DeltaNet forward and backward run one thread per `(batch, head)`; the 64-wide state
-  recurrence is sequential over positions, so there is no cross-position parallelism to exploit.
-  This is the mapping that reproduces the CPU recursion term for term;
+* the DeltaNet recurrence is sequential over positions and cannot be parallelised
+  across them: position p+1 reads the state written by position p. It is parallel over
+  the state columns instead -- one block per `(batch, head)`, one lane per column -- and
+  the per-position matvecs are independent across columns, so the partition is exact.
+  The first version used one thread per `(batch, head)`, which made every 4-byte state
+  load a separate memory round trip; `--profile` measured it at 95% of the step and the
+  rewrite exists because of that measurement;
+* the DeltaNet backward stages the adjoint and both states in shared memory with a
+  padded row pitch (`head_dim + 1`), because lane-per-row reads at pitch `head_dim` put
+  the whole warp on one bank when `head_dim` is a multiple of 32. At `head_dim` 64 that
+  is 50 KiB of dynamic shared, above the 48 KiB default, so the trainer opts in with
+  `cudaFuncSetAttribute` and reports the failure if the device refuses;
 * the DeltaNet adjoint needs every intermediate state, i.e.
-  `batch * heads * sequence * head_dim^2` floats per DeltaNet layer. At 6M with batch 8 and
-  sequence 128 that is 32 MiB per DeltaNet layer (160 MiB across the five of them); at 600M with
-  batch 2 and sequence 32 it is 40 MiB per DeltaNet layer (720 MiB across eighteen);
+  `batch * heads * sequence * head_dim^2` floats per DeltaNet layer. At 6M with batch 8
+  and sequence 128 that is 32 MiB per DeltaNet layer (160 MiB across the five of them);
+  at 600M with batch 2 and sequence 32 it is 40 MiB per DeltaNet layer (720 MiB across
+  eighteen);
 * `head_dim` above 64 is rejected, because the per-row vectors live in fixed 64-wide arrays;
 * the arena holds every activation and both backward scratch regions. The 6M run below needs a
   little under 0.5 GiB at batch 8 x sequence 128, so the default 1 GiB is enough; the 600M
