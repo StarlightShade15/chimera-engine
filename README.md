@@ -197,3 +197,30 @@ cmake -S . -B build-gpu -DCMAKE_BUILD_TYPE=Release -DCHIMERA_ENABLE_CUDA=ON \
 The probe prints the device, then a PASS/FAIL line and a GFLOP/s figure for each kernel
 (`matmul 256/1280/3712` shapes plus softmax, RMSNorm, SiLU and sum). Treat GPU support as
 unverified until that probe passes on real hardware.
+### Measured on real hardware
+
+Quadro-class GTX 1080 (Pascal, sm_61, 20 SMs at 1847 MHz), CUDA 12.8.93, Ubuntu 24.04,
+`-DCMAKE_CUDA_ARCHITECTURES=61`:
+
+```
+device            : NVIDIA GeForce GTX 1080
+compute capability: 6.1
+bf16 native       : no (fp32 path)
+tensor cores      : no
+
+  matmul  256x 256x 256 : max abs error 3.815e-06  PASS  median 0.024 ms -> 1376.7 GFLOP/s
+  matmul 1280x3712x1280 : max abs error 1.106e-04  PASS  median 1.991 ms -> 6110.4 GFLOP/s
+  matmul 1280x1280x1280 : max abs error 9.537e-05  PASS  median 0.704 ms -> 5960.1 GFLOP/s
+  softmax              : max abs error 4.992e-09  PASS
+  rmsnorm              : max abs error 5.052e-07  PASS
+  silu                 : max abs error 1.599e-07  PASS
+  sum                  : device 57.22408 vs host 57.22408  PASS
+```
+
+6.11 TFLOP/s is 69% of the card's 8.87 TFLOP/s FP32 peak. For reference the CPU backend
+measures 7.83 GFLOP/s single-threaded and 37.3 GFLOP/s with its thread pool on the development
+laptop, so the GPU matmul path is ~165x the parallel CPU path and ~780x the single-thread path.
+
+**This does not make training faster yet.** `Tensor` is still `enum class Device { CPU }` with no
+device dispatch, so `chimera_train` remains a pure CPU program. These kernels are the foundation;
+routing model ops to them is the next milestone.
