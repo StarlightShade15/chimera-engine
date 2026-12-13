@@ -1,0 +1,67 @@
+# Design configuration; config parsing/model construction arrive in Milestone 2.
+model:
+  architecture: chimera
+  hidden_size: 1280
+  vocab_size: 64000
+  ffn_intermediate_size: 3712
+  layers: 24
+  attention_heads: 20
+  kv_heads: 4
+  head_dim: 64
+  context_length: 2048
+  target_context_length: 8192
+  tie_word_embeddings: true
+  normalization: rmsnorm
+  activation: swiglu
+  layer_pattern:
+    - deltanet
+    - deltanet
+    - deltanet
+    - gqa_sparse_attention
+    - deltanet
+    - deltanet
+    - deltanet
+    - gqa_sparse_attention
+    - deltanet
+    - deltanet
+    - deltanet
+    - gqa_sparse_attention
+    - deltanet
+    - deltanet
+    - deltanet
+    - gqa_sparse_attention
+    - deltanet
+    - deltanet
+    - deltanet
+    - gqa_sparse_attention
+    - deltanet
+    - deltanet
+    - deltanet
+    - gqa_sparse_attention
+  deltanet:
+    convolution_kernel: 4
+    beta_gate: sigmoid
+    decay_gate: sigmoid
+    state_dtype: fp32
+    query_key_l2_normalization_epsilon: 1.0e-6
+    recurrence: "S_t=gamma_t*S_(t-1)+beta_t*k_t*(v_t-k_t^T*S_(t-1)); y_t=q_t^T*S_t"
+  attention:
+    rope_theta: 10000
+    local_window: 512
+    historical_block_selection: configurable
+  memory_controller:
+    scorer_size: 1280
+    shared_gate_slopes: [memory, sequence_mixer, ffn]
+    per_layer_gate_logits: 3
+    activation: sigmoid
+    parameter_count: 1283
+  residual_integration:
+    pipeline: [first_rmsnorm, engram_plus_sequence_mixer_residual, second_rmsnorm, swiglu_residual]
+    gates_per_layer: [memory, sequence_mixer, ffn]
+  engram:
+    bigram_rows: 99488
+    trigram_rows: 149232
+    factor_size: 256
+    hash: fnv1a64_splitmix64_v1
+    collision_policy: shared_bucket_with_coalesced_sparse_gradients
+    shared_projection_size: 1280

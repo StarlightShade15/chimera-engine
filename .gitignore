@@ -1,0 +1,26 @@
+# build output
+build/
+cmake-build-*/
+out/
+dist/
+
+# model artifacts (large, machine-specific)
+*.ckpt
+*.ckpt.bak
+*.tok
+*.tar.gz
+*.tar.gz.bak
+*.part
+*.binlog
+
+# datasets
+stories.txt
+corpus.txt
+*.jsonl
+*.parquet
+
+# editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

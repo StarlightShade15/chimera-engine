@@ -1,0 +1,24 @@
+{
+  "hidden_size": 128,
+  "vocab_size": 1024,
+  "ffn_intermediate_size": 320,
+  "context_length": 64,
+  "target_context_length": 64,
+  "delta_heads": 8,
+  "attention_heads": 8,
+  "kv_heads": 2,
+  "head_dim": 16,
+  "delta_kernel_size": 4,
+  "local_attention_window": 16,
+  "historical_block_size": 16,
+  "engram_bigram_rows": 2048,
+  "engram_trigram_rows": 4096,
+  "engram_factor_size": 16,
+  "layer_pattern": [
+    "deltanet",
+    "deltanet",
+    "deltanet",
+    "gqa_sparse_attention"
+  ],
+  "historical_attention_blocks": [0]
+}
