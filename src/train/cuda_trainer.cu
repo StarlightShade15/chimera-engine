@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cfloat>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -94,12 +95,17 @@ void gemm_nt(const float* a, const float* b, float* c, int m, int n, int k,
 }
 
 // Row-major C[m,n] = A[k,m]^T * B[k,n] + beta * C.
+//
+// C^T = B^T A, so in cuBLAS terms the first operand is B viewed column-major
+// (n x k, lda = n) and the second is A^T, which is A's row-major storage seen
+// column-major (m x k, ldb = m). ldb is m, not k: a k*m array read as column-major
+// with leading dimension k would be the wrong transpose of A whenever k != m.
 void gemm_tn(const float* a, const float* b, float* c, int m, int n, int k,
              float beta = 0.0F) {
     if (m <= 0 || n <= 0 || k <= 0) return;
     const float alpha = 1.0F;
     check_blas(cublasSgemm(blas(), CUBLAS_OP_N, CUBLAS_OP_T, n, m, k, &alpha, b, n, a,
-                           k, &beta, c, n),
+                           m, &beta, c, n),
                "gemm_tn");
 }
 
@@ -301,7 +307,7 @@ __global__ void xent_forward_kernel(float* loss, float* d_logits, const float* l
     const bool valid = target >= 0 && target < static_cast<long long>(columns) &&
                        target != ignore;
 
-    float local = -INFINITY;
+    float local = -FLT_MAX;
     for (int c = threadIdx.x; c < columns; c += threads) local = fmaxf(local, source[c]);
     scratch[threadIdx.x] = local;
     __syncthreads();
@@ -510,7 +516,7 @@ __global__ void attention_forward_kernel(float* context, float* probabilities,
     const int query_base = row * query_width + head * head_dim;
     float* probability_row = probabilities + scratch_base;
 
-    float maximum = -INFINITY;
+    float maximum = -FLT_MAX;
     for (int i = 0; i < count; ++i) {
         const int key_base = (b * sequence + positions[i]) * key_width + kv_head * head_dim;
         float score = 0.0F;
@@ -963,7 +969,8 @@ __global__ void grad_stats_kernel(const float* data, std::size_t count, double* 
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          i < count; i += stride) {
         const float value = data[i];
-        if (!(value > -INFINITY && value < INFINITY)) {
+        const bool finite_value = value >= -FLT_MAX && value <= FLT_MAX;
+        if (!finite_value) {
             bad = 1;
         } else {
             local += static_cast<double>(value) * value;
@@ -1121,7 +1128,8 @@ struct CudaTrainer::Impl {
 
     void ensure_backward_buffers();
     void forward(const std::vector<std::uint32_t>& flat_ids,
-                 const std::vector<std::int64_t>& flat_targets, std::int64_t ignore);
+                 const std::vector<std::int64_t>& flat_targets, std::int64_t ignore,
+                 const std::vector<int>& host_lengths);
     void backward();
 
     double gradient_norm(bool* finite);
@@ -1129,7 +1137,8 @@ struct CudaTrainer::Impl {
     void clear_gradients();
     CudaStepStats run_step(const std::vector<std::uint32_t>& flat_ids,
                            const std::vector<std::int64_t>& flat_targets,
-                           std::int64_t ignore, bool apply_update);
+                           std::int64_t ignore, bool apply_update,
+                           const std::vector<int>& host_lengths);
 };
 
 namespace {
@@ -1392,11 +1401,10 @@ void CudaTrainer::Impl::ensure_backward_buffers() {
 
 void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
                                 const std::vector<std::int64_t>& flat_targets,
-                                std::int64_t ignore) {
+                                std::int64_t ignore, const std::vector<int>& host_lengths) {
     arena_used = 0;
     upload(flat_ids.data(), ids, rows * sizeof(std::uint32_t));
     upload(flat_targets.data(), targets, rows * sizeof(long long));
-    std::vector<int> host_lengths(batch, static_cast<int>(sequence));
     upload(host_lengths.data(), lengths, batch * sizeof(int));
 
     std::vector<int> host_bigram(rows, 0);
@@ -1848,9 +1856,27 @@ void CudaTrainer::Impl::clear_gradients() {
 
 CudaStepStats CudaTrainer::Impl::run_step(const std::vector<std::uint32_t>& flat_ids,
                                           const std::vector<std::int64_t>& flat_targets,
-                                          std::int64_t ignore, bool apply_update) {
+                                          std::int64_t ignore, bool apply_update,
+                                          const std::vector<int>& host_lengths) {
     if (flat_ids.size() != rows || flat_targets.size() != rows) {
         throw std::invalid_argument("CUDA training step expects batch * sequence ids and targets");
+    }
+    if (!host_lengths.empty()) {
+        if (host_lengths.size() != batch) {
+            throw std::invalid_argument("CUDA training lengths must have one entry per batch row");
+        }
+        for (const int length : host_lengths) {
+            if (length < 0 || static_cast<std::size_t>(length) > sequence) {
+                throw std::invalid_argument(
+                    "CUDA training row length must be between 0 and sequence");
+            }
+        }
+    }
+    std::vector<int> lengths_arg;
+    if (host_lengths.empty()) {
+        lengths_arg.assign(batch, static_cast<int>(sequence));
+    } else {
+        lengths_arg = host_lengths;
     }
     for (const auto id : flat_ids) {
         if (id >= vocab) throw std::out_of_range("input token id exceeds the vocabulary");
@@ -1865,7 +1891,7 @@ CudaStepStats CudaTrainer::Impl::run_step(const std::vector<std::uint32_t>& flat
     clear_gradients();
 
     const auto started = std::chrono::steady_clock::now();
-    forward(flat_ids, flat_targets, ignore);
+    forward(flat_ids, flat_targets, ignore, lengths_arg);
     check(cudaDeviceSynchronize(), "forward");
     const auto after_forward = std::chrono::steady_clock::now();
     backward();
@@ -2023,14 +2049,15 @@ void CudaTrainer::restore_optimizer(std::uint64_t optimizer_step,
 
 CudaStepStats CudaTrainer::step(const std::vector<std::uint32_t>& ids,
                                 const std::vector<std::int64_t>& targets,
-                                std::int64_t ignore_index) {
-    return impl_->run_step(ids, targets, ignore_index, true);
+                                std::int64_t ignore_index,
+                                const std::vector<int>& lengths) {
+    return impl_->run_step(ids, targets, ignore_index, true, lengths);
 }
 
 std::vector<std::vector<float>> CudaTrainer::gradients_for(
     const std::vector<std::uint32_t>& ids, const std::vector<std::int64_t>& targets,
-    std::int64_t ignore_index, double* loss) {
-    const auto stats = impl_->run_step(ids, targets, ignore_index, false);
+    std::int64_t ignore_index, double* loss, const std::vector<int>& lengths) {
+    const auto stats = impl_->run_step(ids, targets, ignore_index, false, lengths);
     if (loss != nullptr) *loss = stats.loss;
     std::vector<std::vector<float>> gradients;
     gradients.reserve(impl_->params.size());

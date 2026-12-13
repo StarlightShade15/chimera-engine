@@ -233,20 +233,41 @@ The tape is a closure graph over host tensors; making it device-aware would mean
 which is why `--check` exists and why it is the gate:
 
 ```sh
+# On the rented box, from the repository root.
+cmake -S . -B build-gpu -DCMAKE_BUILD_TYPE=Release \
+    -DCHIMERA_ENABLE_CUDA=ON \
+    -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+    -DCMAKE_CUDA_ARCHITECTURES=61
+cmake --build build-gpu -j4
+
 # One step, both paths, identical weights: must print PASS before any training.
 ./build-gpu/chimera_gpu_train --model configs/chimera-6m.json \
     --data /workspace/stories.txt --batch 2 --sequence 32 --check
 
-# Train. Defaults are the 6M geometry, batch 2, sequence 32, 50 steps.
+# Train the 6M model. --steps is the total step to stop at, so resuming with a
+# larger --steps continues rather than restarts.
 ./build-gpu/chimera_gpu_train --model configs/chimera-6m.json \
     --data /workspace/stories.txt --batch 8 --sequence 128 \
-    --steps 20000 --checkpoint run.ckpt --checkpoint-every 500
+    --lr 1e-3 --clip 1.0 --steps 20000 \
+    --checkpoint run.ckpt --checkpoint-every 250 --resume
 ```
+
+The run prints per-phase timings (forward, backward, optimizer) and tokens/s every ten steps.
+The per-`(batch, head)` DeltaNet recurrence is the part that will not scale with batch size, so
+its share of the step time is the first thing to read off those numbers.
 
 `--check` runs the CPU autograd tape and the device path from identical weights on the same
 batch, then compares the loss and every parameter gradient. The verdict is `PASS` when the loss
 relative error is below 2e-3 and each tensor is either within 2e-3 relative or 1e-4 absolute;
 FP32 summation order differs between the two, so exact equality is not the bar.
+
+The device sources were also compiled as single-threaded host C++ against a faithful
+column-major SGEMM, so the whole forward and backward could be diffed against the tape before
+spending GPU time. On the 1M geometry the loss matched to all nine printed digits and the worst
+gradient error was 6e-6 at batch 1 x 5, batch 2 x 8 and batch 2 x 12 with a padded row. That
+harness found the one algebra bug the type check could not: `gemm_tn` passed `ldb = k` instead
+of `m`, which corrupts every `A^T B` weight gradient whenever the contraction length differs
+from the output width. It is fixed; the shim is not a substitute for `--check` on the card.
 
 Fidelity details that are easy to get silently wrong, and are therefore explicit:
 
@@ -255,7 +276,10 @@ Fidelity details that are easy to get silently wrong, and are therefore explicit
 * the DeltaNet state keeps the CPU `[di * head_dim + dv]` layout and the same reverse adjoint,
   recomputing the previous state from the saved history;
 * the GQA position set is the same sorted, de-duplicated window plus historical blocks;
-* the Engram row mapping calls `model::EngramMemory::hash_ngram` itself, so it cannot drift.
+* the Engram row mapping calls `model::EngramMemory::hash_ngram` itself, so it cannot drift;
+* the trainer takes a per-row length for every batch row, and attention, the convolution and the
+  DeltaNet recurrence never read a position past it, so a short trailing corpus window cannot
+  leak padding into the loss or any gradient. An empty length list means every row is full.
 
 Documented limits:
 
@@ -263,14 +287,16 @@ Documented limits:
   recurrence is sequential over positions, so there is no cross-position parallelism to exploit.
   This is the mapping that reproduces the CPU recursion term for term;
 * the DeltaNet adjoint needs every intermediate state, i.e.
-  `batch * heads * sequence * head_dim^2` floats per DeltaNet layer. At 6M with batch 2 and
-  sequence 64 that is 4 MiB per DeltaNet layer (20 MiB across the five of them); at 600M with
+  `batch * heads * sequence * head_dim^2` floats per DeltaNet layer. At 6M with batch 8 and
+  sequence 128 that is 32 MiB per DeltaNet layer (160 MiB across the five of them); at 600M with
   batch 2 and sequence 32 it is 40 MiB per DeltaNet layer (720 MiB across eighteen);
 * `head_dim` above 64 is rejected, because the per-row vectors live in fixed 64-wide arrays;
-* the arena holds every activation and both backward scratch regions. The 600M geometry needs
-  about 1.25 GiB at batch 2 x sequence 64 before the backward scratch, so the default 1 GiB
-  arena is not enough for 600M at that size; `--arena-mb` reports the exact shortfall and the
-  trainer refuses to run rather than silently spilling to the host.
+* the arena holds every activation and both backward scratch regions. The 6M run below needs a
+  little under 0.5 GiB at batch 8 x sequence 128, so the default 1 GiB is enough; the 600M
+  geometry needs about 1.25 GiB at batch 2 x sequence 64 before the backward scratch, so it
+  needs `--arena-mb` raised. The trainer reports the exact shortfall and refuses to run rather
+  than silently spilling to the host.
+
 ### GPU BPE: measured
 
 `chimera_bpe_gpu --verify` trains the same corpus on both paths and diffs the tokenizer blobs

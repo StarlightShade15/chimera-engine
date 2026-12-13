@@ -80,14 +80,21 @@ public:
 
     // One optimisation step. `ids` and `targets` are row-major batch * sequence;
     // targets equal to `ignore_index` contribute no loss and no gradient.
+    //
+    // `lengths`, when non-empty, gives the number of real tokens per row. Positions at
+    // or beyond a row's length are never read by attention, the convolution or the
+    // DeltaNet recurrence, and their loss gradient rows are zero, so padding cannot
+    // leak into a real position or into any parameter gradient. An empty vector means
+    // every row is `sequence` long.
     CudaStepStats step(const std::vector<std::uint32_t>& ids,
                        const std::vector<std::int64_t>& targets,
-                       std::int64_t ignore_index = -1);
+                       std::int64_t ignore_index = -1,
+                       const std::vector<int>& lengths = {});
 
     // Forward + backward with gradients accumulated, weights untouched.
     [[nodiscard]] std::vector<std::vector<float>> gradients_for(
         const std::vector<std::uint32_t>& ids, const std::vector<std::int64_t>& targets,
-        std::int64_t ignore_index, double* loss);
+        std::int64_t ignore_index, double* loss, const std::vector<int>& lengths = {});
     [[nodiscard]] std::vector<std::string> parameter_names() const;
 
     void zero_gradients();

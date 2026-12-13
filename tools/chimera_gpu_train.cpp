@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -51,7 +52,7 @@ void usage() {
         << "  --tokenizer path      BPE tokenizer blob; omit to train on raw bytes\n"
         << "  --batch N             rows per step (default 2)\n"
         << "  --sequence N          tokens per row (default 32)\n"
-        << "  --steps N             optimizer steps to run (default 50)\n"
+        << "  --steps N             stop at this total optimizer step (default 50)\n"
         << "  --lr F                AdamW learning rate (default 3e-4)\n"
         << "  --weight-decay F      AdamW weight decay (default 0)\n"
         << "  --clip F              global gradient norm clip (default 1.0)\n"
@@ -134,12 +135,21 @@ Options parse(int argc, char** argv) {
 }
 
 // Lays a padded batch out the way the device path expects: row-major
-// batch * sequence, padding rows carrying id 0 and target -1.
+// batch * sequence, padding rows carrying id 0 and target -1. The per-row length is
+// carried separately so the device path never reads padding.
 void flatten(const Batch& batch, std::size_t sequence, std::vector<std::uint32_t>& ids,
-             std::vector<std::int64_t>& targets) {
+             std::vector<std::int64_t>& targets, std::vector<int>& lengths) {
     ids.assign(batch.inputs.size() * sequence, 0);
     targets.assign(batch.inputs.size() * sequence, -1);
+    lengths.assign(batch.inputs.size(), 0);
     for (std::size_t b = 0; b < batch.inputs.size(); ++b) {
+        if (batch.inputs[b].size() > sequence) {
+            throw std::invalid_argument("a data row is longer than --sequence");
+        }
+        if (batch.inputs[b].size() != batch.targets[b].size()) {
+            throw std::invalid_argument("a data row has mismatched inputs and targets");
+        }
+        lengths[b] = static_cast<int>(batch.inputs[b].size());
         for (std::size_t pos = 0; pos < batch.inputs[b].size(); ++pos) {
             ids[b * sequence + pos] = batch.inputs[b][pos];
             targets[b * sequence + pos] = batch.targets[b][pos];
@@ -169,7 +179,8 @@ int run_check(const Options& options, chimera::model::ChimeraConfig config,
     const auto batch = chimera::data::next_batch(*corpus, cursor, options.batch, options.sequence);
     std::vector<std::uint32_t> ids;
     std::vector<std::int64_t> targets;
-    flatten(batch, options.sequence, ids, targets);
+    std::vector<int> lengths;
+    flatten(batch, options.sequence, ids, targets, lengths);
 
     chimera::train::TrainableChimera host(config, options.seed,
                                           8ull * 1024ull * 1024ull * 1024ull);
@@ -186,7 +197,7 @@ int run_check(const Options& options, chimera::model::ChimeraConfig config,
     const double cpu_loss = forward.loss.data().data()[0];
 
     double gpu_loss = 0.0;
-    const auto gpu_gradients = gpu.gradients_for(ids, targets, -1, &gpu_loss);
+    const auto gpu_gradients = gpu.gradients_for(ids, targets, -1, &gpu_loss, lengths);
 
     if (forward.parameters.size() != gpu_gradients.size()) {
         std::cerr << "check: parameter count differs (cpu " << forward.parameters.size()
@@ -294,8 +305,28 @@ int main(int argc, char** argv) {
 
         if (options.check) return run_check(options, config, gpu);
 
+        // The checkpoint is the authority on the tokenizer and the resume position, so it
+        // is read before the corpus is tokenized.
+        std::optional<chimera::checkpoint::Checkpoint> resume_state;
+        if (options.resume) {
+            if (std::filesystem::exists(options.checkpoint_path)) {
+                resume_state = chimera::checkpoint::load(options.checkpoint_path);
+                if (resume_state->model_json != config.to_json()) {
+                    throw std::invalid_argument(
+                        "the checkpoint was written with a different model configuration");
+                }
+            } else {
+                std::cout << "  resume skipped      : " << options.checkpoint_path
+                          << " does not exist yet\n";
+            }
+        }
+
         std::string tokenizer_blob;
         if (!options.tokenizer_path.empty()) tokenizer_blob = read_text_file(options.tokenizer_path);
+        if (tokenizer_blob.empty() && resume_state && !resume_state->tokenizer.empty()) {
+            tokenizer_blob = resume_state->tokenizer;
+            std::cout << "  tokenizer           : adopted from the checkpoint\n";
+        }
         std::optional<chimera::data::BpeTokenizer> tokenizer;
         if (!tokenizer_blob.empty()) {
             tokenizer.emplace(chimera::data::BpeTokenizer::from_blob(tokenizer_blob));
@@ -323,16 +354,14 @@ int main(int argc, char** argv) {
         std::cout << "  examples            : " << corpus->examples(options.sequence) << '\n';
 
         chimera::data::BatchCursor cursor;
-        if (options.resume) {
-            const auto checkpoint = chimera::checkpoint::load(options.checkpoint_path);
-            if (checkpoint.model_json != config.to_json()) {
-                throw std::invalid_argument(
-                    "the checkpoint was written with a different model configuration");
-            }
-            gpu.load_parameters(checkpoint.parameters);
-            gpu.restore_optimizer(checkpoint.optimizer_step, checkpoint.optimizer_first_moment,
-                                  checkpoint.optimizer_second_moment);
-            cursor.example = checkpoint.data_position;
+        std::uint64_t tokens_seen = 0;
+        if (resume_state) {
+            gpu.load_parameters(resume_state->parameters);
+            gpu.restore_optimizer(resume_state->optimizer_step,
+                                  resume_state->optimizer_first_moment,
+                                  resume_state->optimizer_second_moment);
+            cursor.example = resume_state->data_position;
+            tokens_seen = resume_state->tokens_seen;
             std::cout << "  resumed             : step " << gpu.optimizer_step() << ", position "
                       << cursor.example << '\n';
         }
@@ -359,19 +388,25 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(6);
         const auto started = Clock::now();
         const auto first_step = gpu.optimizer_step();
-        std::uint64_t tokens_seen =
-            gpu.optimizer_step() * static_cast<std::uint64_t>(options.batch * options.sequence);
+        if (tokens_seen == 0) {
+            tokens_seen =
+                gpu.optimizer_step() * static_cast<std::uint64_t>(options.batch * options.sequence);
+        }
         std::size_t skipped = 0;
+        const std::size_t report_every = options.steps > 200 ? 10 : 1;
 
         while (gpu.optimizer_step() < options.steps) {
             const auto batch = chimera::data::next_batch(*corpus, cursor, options.batch,
                                                          options.sequence);
             std::vector<std::uint32_t> ids;
             std::vector<std::int64_t> targets;
-            flatten(batch, options.sequence, ids, targets);
+            std::vector<int> lengths;
+            flatten(batch, options.sequence, ids, targets, lengths);
 
-            const auto stats = gpu.step(ids, targets, -1);
-            tokens_seen += ids.size();
+            const auto stats = gpu.step(ids, targets, -1, lengths);
+            std::size_t real_tokens = 0;
+            for (const int length : lengths) real_tokens += static_cast<std::size_t>(length);
+            tokens_seen += real_tokens;
             if (stats.skipped_nonfinite) {
                 ++skipped;
                 std::cout << "step " << (gpu.optimizer_step() + 1) << "  skipped (non-finite)"
@@ -379,15 +414,19 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            const double total = stats.forward_seconds + stats.backward_seconds +
-                                 stats.update_seconds;
-            const double rate = total > 0.0 ? static_cast<double>(ids.size()) / total : 0.0;
-            std::cout << "step " << std::setw(6) << gpu.optimizer_step() << "  loss "
-                      << std::setw(12) << stats.loss << "  grad_norm " << std::setw(10)
-                      << stats.gradient_norm << "  fwd " << std::setw(8) << stats.forward_seconds
-                      << "s bwd " << std::setw(8) << stats.backward_seconds << "s opt "
-                      << std::setw(7) << stats.update_seconds << "s  " << std::setw(9) << rate
-                      << " tok/s\n";
+            if (gpu.optimizer_step() % report_every == 0 ||
+                gpu.optimizer_step() == options.steps) {
+                const double total = stats.forward_seconds + stats.backward_seconds +
+                                     stats.update_seconds;
+                const double rate = total > 0.0 ? static_cast<double>(real_tokens) / total : 0.0;
+                std::cout << "step " << std::setw(7) << gpu.optimizer_step() << "  loss "
+                          << std::setw(12) << stats.loss << "  grad_norm " << std::setw(10)
+                          << stats.gradient_norm << "  fwd " << std::setw(8)
+                          << stats.forward_seconds << "s bwd " << std::setw(8)
+                          << stats.backward_seconds << "s opt " << std::setw(7)
+                          << stats.update_seconds << "s  " << std::setw(9) << rate
+                          << " tok/s\n";
+            }
 
             if (options.checkpoint_every != 0 && gpu.optimizer_step() % options.checkpoint_every == 0) {
                 save(tokens_seen);
