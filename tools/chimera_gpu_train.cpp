@@ -41,6 +41,7 @@ struct Options {
     bool resume = false;
     bool save = false;
     bool check = false;
+    bool profile = false;
 };
 
 void usage() {
@@ -62,6 +63,7 @@ void usage() {
         << "  --resume              continue from --checkpoint\n"
         << "  --save                write --checkpoint at the end\n"
         << "  --check               diff one step against the CPU autograd tape and exit\n"
+        << "  --profile             per-section device timings (synchronises each boundary)\n"
         << "  --arena-mb N          device scratch for activations, MiB (default 1024)\n";
 }
 
@@ -115,6 +117,8 @@ Options parse(int argc, char** argv) {
             options.save = true;
         } else if (flag == "--check") {
             options.check = true;
+        } else if (flag == "--profile") {
+            options.profile = true;
         } else if (flag == "--help" || flag == "-h") {
             usage();
             std::exit(0);
@@ -292,6 +296,7 @@ int main(int argc, char** argv) {
         device_config.clip_grad_norm = options.clip;
         device_config.seed = options.seed;
         device_config.arena_bytes = options.arena_mb * 1024ull * 1024ull;
+        device_config.profile_sections = options.profile;
 
         std::cout << "Chimera GPU trainer\n";
         std::cout << "  device              : " << chimera::train::CudaTrainer::device_name() << '\n';
@@ -426,6 +431,15 @@ int main(int argc, char** argv) {
                           << stats.backward_seconds << "s opt " << std::setw(7)
                           << stats.update_seconds << "s  " << std::setw(9) << rate
                           << " tok/s\n";
+                if (options.profile) {
+                    const auto& p = stats.profile;
+                    std::cout << "          clear " << p.clear_gradients << " engram " << p.engram_and_embedding
+                              << " dfwd " << p.deltanet_forward << " afwd " << p.attention_forward
+                              << " head " << p.head << " | tail " << p.tail_backward
+                              << " dbwd " << p.deltanet_backward << " abwd " << p.attention_backward
+                              << " emb " << p.embedding_backward << " gnorm " << p.gradient_norm
+                              << " adamw " << p.optimizer << '\n';
+                }
             }
 
             if (options.checkpoint_every != 0 && gpu.optimizer_step() % options.checkpoint_every == 0) {

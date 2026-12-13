@@ -1115,6 +1115,13 @@ struct CudaTrainer::Impl {
     float* d_tail_memory = nullptr;
     float* d_features = nullptr;
 
+    // Section timing. start_marks() stamps the clock; mark(slot) synchronises and adds
+    // the elapsed interval to `slot`. All no-ops unless profile_sections is set.
+    CudaProfile section;
+    std::chrono::steady_clock::time_point last_mark{};
+    void start_marks();
+    void mark(double& slot);
+
     explicit Impl(const CudaTrainConfig& config);
     ~Impl();
 
@@ -1352,6 +1359,20 @@ const TrainParam& CudaTrainer::Impl::param(const std::string& name) const {
     return params[entry->second];
 }
 
+void CudaTrainer::Impl::start_marks() {
+    if (!cfg.profile_sections) return;
+    check(cudaDeviceSynchronize(), "profile sync");
+    last_mark = std::chrono::steady_clock::now();
+}
+
+void CudaTrainer::Impl::mark(double& slot) {
+    if (!cfg.profile_sections) return;
+    check(cudaDeviceSynchronize(), "profile sync");
+    const auto now = std::chrono::steady_clock::now();
+    slot += std::chrono::duration<double>(now - last_mark).count();
+    last_mark = now;
+}
+
 void CudaTrainer::Impl::ensure_backward_buffers() {
     if (buffers_ready) return;
     d_tail_hidden = alloc(rows * hidden);
@@ -1402,6 +1423,7 @@ void CudaTrainer::Impl::ensure_backward_buffers() {
 void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
                                 const std::vector<std::int64_t>& flat_targets,
                                 std::int64_t ignore, const std::vector<int>& host_lengths) {
+    start_marks();
     arena_used = 0;
     upload(flat_ids.data(), ids, rows * sizeof(std::uint32_t));
     upload(flat_targets.data(), targets, rows * sizeof(long long));
@@ -1442,6 +1464,7 @@ void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
     embed_gather_kernel<<<blocks_for(rows * hidden), kThreads>>>(
         dh, param("token_embedding").value, ids, static_cast<int>(rows),
         static_cast<int>(hidden));
+    mark(section.engram_and_embedding);
 
     for (std::size_t layer = 0; layer < layers; ++layer) {
         Saved& s = saved[layer];
@@ -1593,6 +1616,9 @@ void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
             next, s.updated, s.ffn_out, s.gates2, static_cast<int>(rows),
             static_cast<int>(hidden), 2);
         dh = next;
+        mark(mc.layer_pattern[layer] == model::LayerType::DeltaNet
+                 ? section.deltanet_forward
+                 : section.attention_forward);
     }
     hidden_last = dh;
 
@@ -1618,6 +1644,7 @@ void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
         loss, d_logits, logits, targets, static_cast<int>(rows), static_cast<int>(vocab),
         static_cast<long long>(ignore), inv_count);
     check(cudaGetLastError(), "forward launch");
+    mark(section.head);
     // Reserve the backward scratch now, so every later step's activation layout is
     // identical and cannot overlap it.
     ensure_backward_buffers();
@@ -1625,6 +1652,7 @@ void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
 
 void CudaTrainer::Impl::backward() {
     ensure_backward_buffers();
+    start_marks();
     // Tail: logits = final_norm * E^T, loss = xent(logits).
     float* dh = d_tail_hidden;
     float* d_final = d_tail_final;
@@ -1637,6 +1665,7 @@ void CudaTrainer::Impl::backward() {
         dh, param("final_norm").grad, d_final, hidden_last,
         param("final_norm").value, rstd_final, static_cast<int>(rows),
         static_cast<int>(hidden));
+    mark(section.tail_backward);
 
     float* d_memory = d_tail_memory;
     zero(d_memory, rows * hidden);
@@ -1805,6 +1834,7 @@ void CudaTrainer::Impl::backward() {
             static_cast<int>(hidden));
         std::swap(dh, g.d_next);
         check(cudaGetLastError(), "backward launch");
+        mark(deltanet ? section.deltanet_backward : section.attention_backward);
     }
 
     // memory = features * projection.
@@ -1821,6 +1851,7 @@ void CudaTrainer::Impl::backward() {
         param("token_embedding").grad, dh, ids, static_cast<int>(rows),
         static_cast<int>(hidden));
     check(cudaGetLastError(), "backward tail launch");
+    mark(section.embedding_backward);
 }
 
 double CudaTrainer::Impl::gradient_norm(bool* finite) {
@@ -1888,7 +1919,10 @@ CudaStepStats CudaTrainer::Impl::run_step(const std::vector<std::uint32_t>& flat
     }
 
     CudaStepStats stats;
+    section = CudaProfile{};
+    start_marks();
     clear_gradients();
+    mark(section.clear_gradients);
 
     const auto started = std::chrono::steady_clock::now();
     forward(flat_ids, flat_targets, ignore, lengths_arg);
@@ -1909,9 +1943,11 @@ CudaStepStats CudaTrainer::Impl::run_step(const std::vector<std::uint32_t>& flat
 
     bool finite = false;
     stats.gradient_norm = gradient_norm(&finite);
+    mark(section.gradient_norm);
     if (!finite || !std::isfinite(host_loss)) {
         stats.skipped_nonfinite = true;
         clear_gradients();
+        stats.profile = section;
         return stats;
     }
 
@@ -1933,6 +1969,7 @@ CudaStepStats CudaTrainer::Impl::run_step(const std::vector<std::uint32_t>& flat
             }
         }
         update(cfg.learning_rate, bias1, bias2);
+        mark(section.optimizer);
         step = next;
         stats.updated = true;
         stats.update_seconds =
@@ -1940,6 +1977,7 @@ CudaStepStats CudaTrainer::Impl::run_step(const std::vector<std::uint32_t>& flat
                 .count();
         clear_gradients();
     }
+    stats.profile = section;
     return stats;
 }
 

@@ -40,6 +40,26 @@ struct CudaTrainConfig {
     // reset every step. The DeltaNet history dominates it:
     // batch * delta_heads * sequence * head_dim^2 floats per DeltaNet layer.
     std::size_t arena_bytes = 1024ull * 1024ull * 1024ull;
+
+    // Per-section device timing. Each section boundary synchronises, so this costs
+    // a few milliseconds per step and is a diagnostic, not a run mode.
+    bool profile_sections = false;
+};
+
+// Wall-clock split of one step, in seconds. Only the fields enabled by
+// CudaTrainConfig::profile_sections are filled; the rest stay zero.
+struct CudaProfile {
+    double clear_gradients = 0.0;
+    double engram_and_embedding = 0.0;
+    double deltanet_forward = 0.0;
+    double attention_forward = 0.0;
+    double head = 0.0;  // final norm, tied logits, cross entropy
+    double tail_backward = 0.0;
+    double deltanet_backward = 0.0;
+    double attention_backward = 0.0;
+    double embedding_backward = 0.0;
+    double gradient_norm = 0.0;
+    double optimizer = 0.0;
 };
 
 struct CudaStepStats {
@@ -50,6 +70,7 @@ struct CudaStepStats {
     double update_seconds = 0.0;
     bool updated = false;
     bool skipped_nonfinite = false;
+    CudaProfile profile;
 };
 
 class CudaTrainer {
