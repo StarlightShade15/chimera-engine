@@ -1762,7 +1762,6 @@ void CudaTrainer::Impl::backward() {
 
         if (deltanet) {
             const std::size_t dwidth = delta_heads * head_dim;
-            const std::size_t state_size = head_dim * head_dim;
             zero(g.d_cq, rows * dwidth);
             zero(g.d_ck, rows * dwidth);
             zero(g.d_cv, rows * dwidth);

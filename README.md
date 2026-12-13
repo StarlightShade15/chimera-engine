@@ -323,6 +323,44 @@ Documented limits:
   needs `--arena-mb` raised. The trainer reports the exact shortfall and refuses to run rather
   than silently spilling to the host.
 
+### GPU training: measured step time
+
+`--profile` splits one step into device sections. On the GTX 1080, 6M geometry, batch 8 x
+sequence 128 (1024 tokens), before and after the DeltaNet rewrite:
+
+```
+                       before        after
+forward             0.0567 s      0.0117 s
+  DeltaNet          0.0526 s      0.0076 s
+  attention         0.0033 s      0.0034 s
+backward            0.3123 s      0.1197 s
+  DeltaNet          0.3011 s      0.1080 s
+  attention         0.0113 s      0.0108 s
+  embedding tail    0.0008 s      0.0008 s
+gradient norm       0.0019 s      0.0019 s
+AdamW               0.0023 s      0.0023 s
+                 ------------   -----------
+                   0.3732 s      0.1338 s
+                    2756 tok/s     7659 tok/s
+```
+
+Two things to read off it. First, one change -- one thread per block became one lane per state
+column -- removed 2.8x of the step, and 95% of what remains is still inside the DeltaNet
+backward. Second, every other section together is under 30 ms, so the attention path, the
+Engram tables, the gradient-norm reduction and AdamW are not worth touching at this size.
+
+The DeltaNet backward is now memory bound rather than arithmetic bound: it stages
+`2 * head_dim^2` floats of state per position into shared memory so the row-wise products read
+broadcasts instead of strided columns. The next step is to stop staging and reduce those
+products across lanes with a block reduction, since every lane already holds its column of
+everything needed. Not attempted: the arithmetic identity has to be preserved exactly, and it
+needs the same CPU-vs-GPU gate to prove it before it is worth touching.
+
+The launch geometry also has to be a multiple of the SM count to keep every wave full. At batch
+8 the DeltaNet launches 8 x 8 = 64 blocks, which is four waves of 20 SMs with the last wave 4/20
+occupied; at batch 10 it is 80 blocks, four full waves, so 25% more tokens for the same wall
+clock.
+
 ### GPU BPE: measured
 
 `chimera_bpe_gpu --verify` trains the same corpus on both paths and diffs the tokenizer blobs
