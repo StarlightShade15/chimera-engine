@@ -24,10 +24,17 @@ KV cache with eviction, and token-at-a-time streaming generation (`chimera_gener
 checkpointed tokenizer. CTOK dataset mixtures and validation are not yet wired into the training
 CLI.
 
-**Not implemented yet:** CUDA, hybrid/offloaded execution, BF16/FP16/quantized compute kernels,
-quantized/paged KV cache, HTTP/OpenAI API, model conversion, activation checkpointing, sparse
-Engram optimizer state, per-group optimizer settings, and training-CLI integration for CTOK shards
-and dataset mixtures. The training loop is CPU FP32 only.
+**CUDA backend (phase 1, off by default):** a caching device allocator, pinned host memory,
+cuBLAS FP32 matmul, and add/scale/SiLU/GELU/sum/softmax/RMSNorm kernels written without
+warp-synchronous primitives so Pascal (sm_60/61) through Hopper (sm_90) all work. `chimera_gpu_probe`
+validates every kernel against a CPU reference and reports GFLOP/s. This is the foundation only:
+Tensor ops are not yet device-dispatched, and no model layer runs on the GPU yet.
+
+**Not implemented yet:** GPU device dispatch for `Tensor` and the autograd tape, GPU DeltaNet /
+attention / Engram / optimizer kernels, hybrid/offloaded execution, BF16/FP16 mixed precision,
+quantized compute kernels, quantized/paged KV cache, HTTP/OpenAI API, model conversion, activation
+checkpointing, sparse Engram optimizer state, per-group optimizer settings, and training-CLI
+integration for CTOK shards and dataset mixtures. The training loop is CPU FP32 only.
 
 ## Requirements
 
@@ -168,3 +175,25 @@ See [docs/architecture.md](docs/architecture.md) for the architecture audit, the
 DeltaNet recurrence, the Engram collision strategy, the tensor/device abstraction, the
 memory-manager design, the backward-pass derivations, the checkpoint layout, known limitations,
 and the roadmap.
+
+## CUDA backend
+
+The GPU backend is build-gated so CPU-only machines never need a toolkit.
+
+```sh
+cmake -S . -B build-gpu -DCMAKE_BUILD_TYPE=Release -DCHIMERA_ENABLE_CUDA=ON
+cmake --build build-gpu -j
+./build-gpu/chimera_gpu_probe
+```
+
+The default fat binary targets `60;61;70;75;80;86;89;90`. Narrow it to your card to cut build
+time substantially:
+
+```sh
+cmake -S . -B build-gpu -DCMAKE_BUILD_TYPE=Release -DCHIMERA_ENABLE_CUDA=ON \
+      -DCMAKE_CUDA_ARCHITECTURES=86
+```
+
+The probe prints the device, then a PASS/FAIL line and a GFLOP/s figure for each kernel
+(`matmul 256/1280/3712` shapes plus softmax, RMSNorm, SiLU and sum). Treat GPU support as
+unverified until that probe passes on real hardware.
