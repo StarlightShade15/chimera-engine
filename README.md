@@ -224,3 +224,26 @@ laptop, so the GPU matmul path is ~165x the parallel CPU path and ~780x the sing
 **This does not make training faster yet.** `Tensor` is still `enum class Device { CPU }` with no
 device dispatch, so `chimera_train` remains a pure CPU program. These kernels are the foundation;
 routing model ops to them is the next milestone.
+### GPU BPE: measured
+
+`chimera_bpe_gpu --verify` trains the same corpus on both paths and diffs the tokenizer blobs
+byte for byte. GTX 1080 (sm_61), CUDA 12.8.93, 2,000,000-byte slice, vocab 4096, 3840 merges:
+
+```
+device              : NVIDIA GeForce GTX 1080 (sm_61)
+corpus              : 2000000 bytes
+cpu train           : 81.15 s
+gpu train           : 14.44 s (3840 merges)
+verify vs cpu       : IDENTICAL
+round trip          : exact
+```
+
+**5.6x faster and byte-identical**, including the merge tie-break rule and the wrap-around carry
+between rewrite windows. Extrapolated to the 22.5 MB TinyStories corpus: ~15 min on CPU versus
+~3 min on GPU.
+
+The remaining cost is the algorithm, not the card: each merge still rescans the whole sequence,
+so work stays O(text x vocabulary). Counting runs at roughly 530M atomics/s; the 67 MB histogram
+clear per merge accounts for about 1.3 s of the 14.4 s. Incremental counting (recount only pairs
+adjacent to merge sites) is the change that would take this to seconds, and it applies to the CPU
+path too.
