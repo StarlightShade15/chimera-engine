@@ -50,7 +50,14 @@ DeviceInfo describe(int index) {
     info.minor = prop.minor;
     info.total_memory = prop.totalGlobalMem;
     info.multiprocessors = prop.multiProcessorCount;
-    info.clock_mhz = prop.clockRate / 1000;
+    // CUDA 13 removed the clockRate field from cudaDeviceProp; the attribute query
+    // is the stable spelling and works on CUDA 12 as well.
+    int clock_khz = 0;
+    if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, index) == cudaSuccess) {
+        info.clock_mhz = static_cast<unsigned>(clock_khz / 1000);
+    } else {
+        info.clock_mhz = 0;
+    }
     info.supports_bf16 = prop.major >= 8;
     info.supports_tensor_cores = prop.major >= 7;
     std::size_t free_bytes = 0;
