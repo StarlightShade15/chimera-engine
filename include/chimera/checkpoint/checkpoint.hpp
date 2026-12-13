@@ -38,6 +38,9 @@ struct Checkpoint {
 // `path.bak` until the replacement succeeds) so an interrupted save cannot destroy
 // the last good checkpoint.
 void save(const std::string& path, const Checkpoint& checkpoint);
+// The step recorded in an existing checkpoint, read from the header without deserialising
+// the tensors. Lets a writer refuse to replace a file that is ahead of it.
+[[nodiscard]] std::uint64_t stored_step(const std::string& path);
 [[nodiscard]] Checkpoint load(const std::string& path);
 
 } // namespace chimera::checkpoint

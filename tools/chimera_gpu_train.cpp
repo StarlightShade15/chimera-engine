@@ -1,3 +1,13 @@
+#if defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <unistd.h>
+#endif
+
 #include "chimera/checkpoint/checkpoint.hpp"
 #include "chimera/data/text.hpp"
 #include "chimera/model/config.hpp"
@@ -42,6 +52,74 @@ struct Options {
     bool save = false;
     bool check = false;
     bool profile = false;
+};
+
+bool process_alive(long pid) {
+#if defined(_WIN32)
+    if (pid <= 0) return false;
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (handle == nullptr) return false;
+    DWORD code = 0;
+    const bool alive = GetExitCodeProcess(handle, &code) != 0 && code == STILL_ACTIVE;
+    CloseHandle(handle);
+    return alive;
+#else
+    if (pid <= 0) return false;
+    return ::kill(static_cast<pid_t>(pid), 0) == 0 || errno == EPERM;
+#endif
+}
+
+long current_pid() {
+#if defined(_WIN32)
+    return static_cast<long>(GetCurrentProcessId());
+#else
+    return static_cast<long>(::getpid());
+#endif
+}
+
+// One trainer per checkpoint file. Two processes writing the same checkpoint is how a run
+// silently loses steps: each resumes from whatever the other last wrote, so a lower step
+// count can replace a higher one, and the loss curve jumps backwards. The lock turns that
+// into a startup error naming the pid to stop.
+class CheckpointLock {
+public:
+    explicit CheckpointLock(const std::string& checkpoint_path) {
+        if (checkpoint_path.empty()) return;
+        path_ = checkpoint_path + ".lock";
+        std::ifstream existing(path_);
+        if (existing) {
+            long pid = 0;
+            existing >> pid;
+            existing.close();
+            if (pid > 0 && process_alive(pid)) {
+                throw std::runtime_error(
+                    "another trainer (pid " + std::to_string(pid) + ") already owns " +
+                    checkpoint_path + "; stop it with `kill -INT " + std::to_string(pid) +
+                    "` before starting a second one");
+            }
+            // The pid is gone, so the file is a leftover from a killed run.
+            std::error_code ignored;
+            std::filesystem::remove(path_, ignored);
+        }
+        std::ofstream lock(path_, std::ios::trunc);
+        if (!lock) throw std::runtime_error("cannot create lock file: " + path_);
+        lock << current_pid() << '\n';
+        if (!lock) throw std::runtime_error("cannot write lock file: " + path_);
+        held_ = true;
+    }
+
+    ~CheckpointLock() {
+        if (!held_) return;
+        std::error_code ignored;
+        std::filesystem::remove(path_, ignored);
+    }
+
+    CheckpointLock(const CheckpointLock&) = delete;
+    CheckpointLock& operator=(const CheckpointLock&) = delete;
+
+private:
+    std::string path_;
+    bool held_ = false;
 };
 
 void usage() {
@@ -304,6 +382,12 @@ int main(int argc, char** argv) {
                   << '\n';
         std::cout << "  model configuration : " << options.model_path << '\n';
 
+        // Before the model is uploaded: a second trainer on the same card halves both runs
+        // and they take turns overwriting each other's checkpoint. --check writes nothing,
+        // so it is allowed alongside a training run.
+        std::optional<CheckpointLock> checkpoint_lock;
+        if (!options.check) checkpoint_lock.emplace(options.checkpoint_path);
+
         chimera::train::CudaTrainer gpu(device_config);
         std::cout << "  parameters          : " << gpu.parameter_count() << " (device resident)\n";
         std::cout << "  batch x sequence    : " << options.batch << " x " << options.sequence
@@ -373,8 +457,30 @@ int main(int argc, char** argv) {
                       << cursor.example << '\n';
         }
 
+        bool refused_stale_write = false;
         const auto save = [&](std::uint64_t tokens_seen) {
             if (options.checkpoint_path.empty()) return;
+            // A second trainer, or a leftover from one, can leave the file ahead of this run.
+            // Replacing it would discard those steps, so refuse and keep training.
+            if (std::filesystem::exists(options.checkpoint_path)) {
+                std::uint64_t existing = 0;
+                bool readable = true;
+                try {
+                    existing = chimera::checkpoint::stored_step(options.checkpoint_path);
+                } catch (const std::exception&) {
+                    readable = false;  // unreadable or foreign file: overwrite it
+                }
+                if (readable && existing > gpu.optimizer_step()) {
+                    if (!refused_stale_write) {
+                        std::cout << "  checkpoint refused  : " << options.checkpoint_path
+                                  << " holds step " << existing
+                                  << ", newer than this run's " << gpu.optimizer_step()
+                                  << "; is another trainer running?\n";
+                        refused_stale_write = true;
+                    }
+                    return;
+                }
+            }
             chimera::checkpoint::Checkpoint checkpoint;
             checkpoint.model_json = config.to_json();
             checkpoint.step = gpu.optimizer_step();

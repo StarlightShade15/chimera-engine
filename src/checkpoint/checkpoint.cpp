@@ -236,6 +236,30 @@ void save(const std::string& path, const Checkpoint& checkpoint) {
     std::filesystem::remove(backup, error);
 }
 
+std::uint64_t stored_step(const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot open checkpoint for reading: " + path);
+    char magic[sizeof(kMagic)]{};
+    input.read(magic, sizeof(magic));
+    if (!input || std::memcmp(magic, kMagic, sizeof(kMagic)) != 0) {
+        throw std::invalid_argument("not a Chimera checkpoint file: " + path);
+    }
+    std::uint32_t version = 0;
+    std::uint64_t json_bytes = 0;
+    input.read(reinterpret_cast<char*>(&version), sizeof(version));
+    input.read(reinterpret_cast<char*>(&json_bytes), sizeof(json_bytes));
+    if (!input) throw std::invalid_argument("checkpoint header is truncated: " + path);
+    if (version < kMinVersion || version > kVersion || json_bytes == 0 ||
+        json_bytes > kMaxJsonBytes) {
+        throw std::invalid_argument("checkpoint header is invalid: " + path);
+    }
+    input.seekg(static_cast<std::streamoff>(json_bytes), std::ios::cur);
+    std::uint64_t step = 0;
+    input.read(reinterpret_cast<char*>(&step), sizeof(step));
+    if (!input) throw std::invalid_argument("checkpoint header is truncated: " + path);
+    return step;
+}
+
 Checkpoint load(const std::string& path) {
     Reader reader(path);
     char magic[sizeof(kMagic)]{};

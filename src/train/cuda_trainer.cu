@@ -542,11 +542,26 @@ __global__ void attention_forward_kernel(float* context, float* probabilities,
     for (int i = count; i < capacity; ++i) probability_row[i] = 0.0F;
 }
 
-__global__ void attention_backward_kernel(
-    float* d_queries, float* d_keys, float* d_values, const float* d_context,
-    const float* probabilities, int* positions_scratch, float* d_probability_scratch,
-    const float* queries, const float* keys, const float* values, int batch,
-    int sequence, int heads, int kv_heads, int head_dim, int local_window,
+// Attention backward, in three passes with no atomics.
+//
+// The single-pass version did three atomicAdds per key and per key dimension -- 48M
+// contended float atomics per attention layer per step at 6M -- and because one thread owned
+// a whole head vector, every 32-float read was issued as 32 separate 4-byte transactions.
+// Both costs disappear when the chain is expressed as gathers:
+//
+//   W[i,j]   = P[i,j] * (dP[i,j] - sum_j P[i,j] dP[i,j]) / sqrt(head_dim)
+//   dq[i,d]  = sum_j W[i,j] * k[j,d]
+//   dk[j,d]  = sum_i W[i,j] * q[i,d]
+//   dv[j,d]  = sum_i P[i,j] * dOut[i,d]
+//
+// Pass 1 computes W for one (row, head) and writes P and W densely as [b][head][i][j];
+// pairs that are masked out stay zero, so the gathers can read them without re-deriving the
+// mask. Consecutive threads in the gathers differ in d, so each vector read is one coalesced
+// transaction, and no two threads write the same element.
+__global__ void attention_score_backward_kernel(
+    const float* d_context, const float* probabilities, int* positions_scratch,
+    float* d_probability_scratch, const float* values, float* dense_p, float* dense_w,
+    int batch, int sequence, int heads, int kv_heads, int head_dim, int local_window,
     const int* historical_blocks, int historical_count, int historical_size, int capacity,
     const int* lengths) {
     const int total = batch * sequence * heads;
@@ -573,6 +588,8 @@ __global__ void attention_backward_kernel(
     const int query_base = row * query_width + head * head_dim;
     const float* probability_row = probabilities + scratch_base;
     const float* upstream = d_context + query_base;
+    const std::size_t dense_row =
+        (static_cast<std::size_t>(b) * heads + head) * sequence + pos;
 
     float dot = 0.0F;
     for (int i = 0; i < count; ++i) {
@@ -585,14 +602,87 @@ __global__ void attention_backward_kernel(
         dot += probability_row[i] * total_probability;
     }
     for (int i = 0; i < count; ++i) {
-        const float weight = probability_row[i] * (d_probability[i] - dot) * scale;
+        const float probability = probability_row[i];
+        const float weight = probability * (d_probability[i] - dot) * scale;
+        const std::size_t slot = dense_row * sequence + positions[i];
+        dense_p[slot] = probability;
+        dense_w[slot] = weight;
+    }
+}
+
+__global__ void attention_query_grad_kernel(
+    float* d_queries, const float* keys, const float* dense_w, int* positions_scratch,
+    int batch, int sequence, int heads, int kv_heads, int head_dim, int local_window,
+    const int* historical_blocks, int historical_count, int historical_size, int capacity,
+    const int* lengths) {
+    const int total = batch * sequence * heads * head_dim;
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= total) return;
+    const int d = index % head_dim;
+    const int rest = index / head_dim;  // row * heads + head
+    const int head = rest % heads;
+    const int row = rest / heads;
+    const int b = row / sequence;
+    const int pos = row - b * sequence;
+    if (pos >= lengths[b]) return;
+
+    const int query_width = heads * head_dim;
+    const int key_width = kv_heads * head_dim;
+    const int kv_head = head / (heads / kv_heads);
+    const std::size_t scratch_base = static_cast<std::size_t>(rest) * capacity;
+    int* positions = positions_scratch + scratch_base;
+    const int count = gather_positions(pos, local_window, historical_blocks,
+                                       historical_count, historical_size, positions,
+                                       capacity);
+    const std::size_t dense_row =
+        (static_cast<std::size_t>(b) * heads + head) * sequence + pos;
+
+    float sum = 0.0F;
+    for (int i = 0; i < count; ++i) {
         const int key_base = (b * sequence + positions[i]) * key_width + kv_head * head_dim;
-        for (int d = 0; d < head_dim; ++d) {
-            atomicAdd(&d_queries[query_base + d], weight * keys[key_base + d]);
-            atomicAdd(&d_keys[key_base + d], weight * queries[query_base + d]);
-            atomicAdd(&d_values[key_base + d], probability_row[i] * upstream[d]);
+        sum += dense_w[dense_row * sequence + positions[i]] * keys[key_base + d];
+    }
+    d_queries[row * query_width + head * head_dim + d] += sum;
+}
+
+__global__ void attention_key_value_grad_kernel(
+    float* d_keys, float* d_values, const float* queries, const float* d_context,
+    const float* dense_p, const float* dense_w, int batch, int sequence, int heads,
+    int kv_heads, int head_dim, const int* lengths) {
+    const int total = batch * sequence * kv_heads * head_dim;
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= total) return;
+    const int d = index % head_dim;
+    const int rest = index / head_dim;
+    const int kv_head = rest % kv_heads;
+    const int key_pos = (rest / kv_heads) % sequence;
+    const int b = rest / kv_heads / sequence;
+    const int length = lengths[b];
+    if (key_pos >= length) return;
+
+    const int query_width = heads * head_dim;
+    const int key_width = kv_heads * head_dim;
+    const int group = heads / kv_heads;
+    float d_key = 0.0F;
+    float d_value = 0.0F;
+    // Causal, so queries before this key cannot attend it; every pair outside the mask is
+    // zero in the dense buffers and contributes nothing.
+    for (int i = key_pos; i < length; ++i) {
+        const int row = b * sequence + i;
+        for (int g = 0; g < group; ++g) {
+            const int head = kv_head * group + g;
+            const std::size_t slot =
+                (static_cast<std::size_t>(b) * heads + head) * sequence + i;
+            const std::size_t dense = slot * sequence + key_pos;
+            const int element = row * query_width + head * head_dim + d;
+            d_key += dense_w[dense] * queries[element];
+            d_value += dense_p[dense] * d_context[element];
         }
     }
+    const std::size_t target =
+        (static_cast<std::size_t>(b) * sequence + key_pos) * key_width + kv_head * head_dim;
+    d_keys[target + d] += d_key;
+    d_values[target + d] += d_value;
 }
 
 // DeltaNet. One block per (batch, head) and one thread per state column.
@@ -1129,6 +1219,8 @@ struct CudaTrainer::Impl {
     int historical_count = 0;
     int* attn_positions = nullptr;
     float* attn_scratch = nullptr;
+    float* attn_dense_p = nullptr;
+    float* attn_dense_w = nullptr;
 
     float* loss = nullptr;
     double* norm_sum = nullptr;
@@ -1359,6 +1451,13 @@ CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.
               "malloc attention positions");
         check(cudaMalloc(reinterpret_cast<void**>(&attn_scratch), slots * sizeof(float)),
               "malloc attention scratch");
+        // Dense [b][head][i][j] pairs. These are what let the query and key/value gradient
+        // passes be gathers instead of atomics.
+        const std::size_t dense = rows * heads * sequence;
+        check(cudaMalloc(reinterpret_cast<void**>(&attn_dense_p), dense * sizeof(float)),
+              "malloc attention probabilities");
+        check(cudaMalloc(reinterpret_cast<void**>(&attn_dense_w), dense * sizeof(float)),
+              "malloc attention weights");
     }
 
     saved.resize(layers);
@@ -1381,6 +1480,8 @@ CudaTrainer::Impl::~Impl() {
     if (historical_blocks != nullptr) cudaFree(historical_blocks);
     if (attn_positions != nullptr) cudaFree(attn_positions);
     if (attn_scratch != nullptr) cudaFree(attn_scratch);
+    if (attn_dense_p != nullptr) cudaFree(attn_dense_p);
+    if (attn_dense_w != nullptr) cudaFree(attn_dense_w);
     if (loss != nullptr) cudaFree(loss);
     if (norm_sum != nullptr) cudaFree(norm_sum);
     if (nonfinite != nullptr) cudaFree(nonfinite);
@@ -1855,14 +1956,28 @@ void CudaTrainer::Impl::backward() {
             gemm_tn(s.mixed_input, g.d_mixed, param(prefix + "attention.o").grad,
                     static_cast<int>(qwidth), static_cast<int>(hidden),
                     static_cast<int>(rows), 1.0F);
-            attention_backward_kernel<<<blocks_for(rows * heads), kThreads>>>(
-                g.d_rq, g.d_rk, g.d_vp, g.d_mixed_input, s.probabilities, attn_positions,
-                attn_scratch, s.rq, s.rk, s.vp, static_cast<int>(batch),
+            const std::size_t dense_slots = rows * heads * sequence;
+            zero(attn_dense_p, dense_slots);
+            zero(attn_dense_w, dense_slots);
+            attention_score_backward_kernel<<<blocks_for(rows * heads), kThreads>>>(
+                g.d_mixed_input, s.probabilities, attn_positions, attn_scratch, s.vp,
+                attn_dense_p, attn_dense_w, static_cast<int>(batch),
                 static_cast<int>(sequence), static_cast<int>(heads),
                 static_cast<int>(kv_heads), static_cast<int>(head_dim),
                 static_cast<int>(mc.local_attention_window), historical_blocks,
                 historical_count, static_cast<int>(mc.historical_block_size),
                 static_cast<int>(attn_capacity), lengths);
+            attention_query_grad_kernel<<<blocks_for(rows * qwidth), kThreads>>>(
+                g.d_rq, s.rk, attn_dense_w, attn_positions, static_cast<int>(batch),
+                static_cast<int>(sequence), static_cast<int>(heads),
+                static_cast<int>(kv_heads), static_cast<int>(head_dim),
+                static_cast<int>(mc.local_attention_window), historical_blocks,
+                historical_count, static_cast<int>(mc.historical_block_size),
+                static_cast<int>(attn_capacity), lengths);
+            attention_key_value_grad_kernel<<<blocks_for(rows * kwidth), kThreads>>>(
+                g.d_rk, g.d_vp, s.rq, g.d_mixed_input, attn_dense_p, attn_dense_w,
+                static_cast<int>(batch), static_cast<int>(sequence), static_cast<int>(heads),
+                static_cast<int>(kv_heads), static_cast<int>(head_dim), lengths);
             zero(g.d_qp, rows * qwidth);
             zero(g.d_kp, rows * kwidth);
             rope_backward_kernel<<<blocks_for(rows * qwidth / 2), kThreads>>>(

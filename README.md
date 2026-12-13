@@ -258,8 +258,40 @@ The run prints per-phase timings (forward, backward, optimizer) and tokens/s eve
 Stop a run with Ctrl-C, never Ctrl-Z: Ctrl-Z suspends the process instead of ending it, and a
 suspended process keeps its whole CUDA context allocated. `nvidia-smi` then shows the card full
 with no process listed under it and 0% utilisation, and the next run fails to allocate. If that
-happens, `jobs -l` in the shell that suspended it and `kill %1`, or `sudo pkill -9
-chimera_gpu_train`; the memory is back as soon as the process is gone.
+happens, `jobs -l` in the shell that suspended it and `kill %1`, or `pkill -INT -f
+chimera_gpu_train`; the memory is back as soon as the process is gone. `kill -9` works too;
+signals to avoid are 7 (SIGBUS) and anything above 15.
+
+Two guards exist because both failures are silent rather than loud. The trainer takes a `<checkpoint>.lock`
+file holding its pid and refuses to start if that pid is still alive, so a second trainer cannot
+halve the throughput and take turns with the first over the same file. And `save` refuses to
+replace a checkpoint whose recorded step is ahead of the run, printing `checkpoint refused`
+once instead of discarding the newer steps.
+
+### Moving a run to another GPU
+
+`run.ckpt` is the model. It is a plain little-endian FP32 container with the configuration JSON,
+every parameter, both AdamW moments, the step, the corpus position, the token sequence count and
+the tokenizer blob — no CUDA-specific state, no device pointers, no architecture dependency. Copy
+it to the new box and resume with the same command; nothing is retrained and the loss curve
+continues where it stopped.
+
+```sh
+sha256sum run.ckpt                      # on the old box
+scp run.ckpt newbox:/workspace/        # then check the same hash there
+```
+
+Only two things must change on a different card:
+
+* `-DCMAKE_CUDA_ARCHITECTURES` must include the new compute capability. A binary built only for
+  `61` does not run on `sm_86` or `sm_89`; build on the new box with `-DCMAKE_CUDA_ARCHITECTURES=native`
+  or list several (`"61;80;89"`) to carry one binary between machines. CUDA 12.x still compiles
+  `sm_60`/`61`, which is why the toolkit stayed on 12.8;
+* `--batch` should be re-measured, not assumed. The step time is dominated by per-block memory
+  latency, so a card with more SMs wants more blocks in flight: raise `--batch` until the
+  reported tok/s stops improving, then keep the value before the peak. `--profile` says which
+  section to blame if it does not scale.
+
 
 `--check` runs the CPU autograd tape and the device path from identical weights on the same
 batch, then compares the loss and every parameter gradient. The verdict is `PASS` when the loss
@@ -333,7 +365,15 @@ Documented limits:
   and sequence 128 that is 32 MiB per DeltaNet layer (160 MiB across the five of them);
   at 600M with batch 2 and sequence 32 it is 40 MiB per DeltaNet layer (720 MiB across
   eighteen);
-* `head_dim` above 64 is rejected, because the per-row vectors live in fixed 64-wide arrays;
+* the attention backward is three passes rather than one, because the one-pass form has each
+  thread own a whole head vector and `atomicAdd` its way into `dq`/`dk`/`dv`: three atomics per
+  key and per key dimension, i.e. 48M contended float atomics per attention layer per step at
+  6M. The measured signature is the tell -- `abwd` grew 3.2x when the batch grew 1.875x
+  (10.8 ms at 1024 tokens, 34.4 ms at 1920), which is contention and not arithmetic. The three
+  passes write probabilities and softmax gradients densely as `[b][head][i][j]` and then gather,
+  so no element is written twice and each 32-float vector read is one coalesced transaction. The
+  dense buffers cost `batch * heads * sequence^2 * 8` bytes (7.8 MiB per layer at batch 10 x 128)
+  and are allocated once, outside the arena;
 * the arena holds every activation and both backward scratch regions. The 6M run below needs a
   little under 0.5 GiB at batch 8 x sequence 128, so the default 1 GiB is enough; the 600M
   geometry needs about 1.25 GiB at batch 2 x sequence 64 before the backward scratch, so it
@@ -364,19 +404,34 @@ AdamW               0.0023 s      0.0023 s
 Two things to read off it. First, one change -- one thread per block became one lane per state
 column -- removed 2.8x of the step, and 95% of what remains is still inside the DeltaNet
 backward. Second, every other section together is under 30 ms, so the attention path, the
-Engram tables, the gradient-norm reduction and AdamW are not worth touching at this size.
+Engram tables, the gradient-norm reduction and AdamW were not worth touching at that size.
 
-The DeltaNet backward is now memory bound rather than arithmetic bound: it stages
-`2 * head_dim^2` floats of state per position into shared memory so the row-wise products read
-broadcasts instead of strided columns. The next step is to stop staging and reduce those
-products across lanes with a block reduction, since every lane already holds its column of
-everything needed. Not attempted: the arithmetic identity has to be preserved exactly, and it
-needs the same CPU-vs-GPU gate to prove it before it is worth touching.
+The next measurement was at a different shape, so it is quoted per token. Both changes below are
+verified against the tape, not just timed:
 
-The launch geometry also has to be a multiple of the SM count to keep every wave full. At batch
-8 the DeltaNet launches 8 x 8 = 64 blocks, which is four waves of 20 SMs with the last wave 4/20
-occupied; at batch 10 it is 80 blocks, four full waves, so 25% more tokens for the same wall
-clock.
+```
+                        batch 8       batch 10      batch 15
+forward                11.4 us       9.5 us        10.0 us
+backward               116.9 us      32.7 us       35.6 us
+  of which DeltaNet    105.5 us      not split     16.9 us
+  of which attention    10.5 us      not split     17.9 us
+gradient norm + AdamW   4.1 us       3.1 us        2.2 us
+step total             130.7 us      44.1 us       47.7 us
+tokens/s               7,659         22,840        21,398
+```
+
+Batch 10 was timed for the step total only, so its two backward components are left blank rather
+than interpolated. The 3x from batch 8 to batch 10 is the gate-scalar change: the two per-position
+scalars the DeltaNet backward needs are sums over the whole `head_dim x head_dim` block, and they
+were still being computed by a `head_dim^2` serial loop on lane 0 while the rest of the warp
+idled.
+
+The batch sweep is the other result, and it contradicts the wave-fill reasoning that predicted it.
+Raising the batch from 8 to 10 tripled throughput, but 10 to 15 lowered it 6%: `abwd` grew 1.7x
+per token while `dbwd` fell, which is contention rather than arithmetic. Every thread in the old
+attention backward `atomicAdd`ed three times per key, so more threads meant more collisions on the
+same addresses. That is what the three-pass rewrite removes; until it is measured on the card,
+batch 10 is the setting to keep.
 
 ### GPU BPE: measured
 

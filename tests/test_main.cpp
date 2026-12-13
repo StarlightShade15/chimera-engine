@@ -840,6 +840,8 @@ void test_checkpoint_roundtrip_and_resume() {
     near(static_cast<float>(continued_restored.accumulated_loss),
          static_cast<float>(continued_original.accumulated_loss), 1.0e-6F,
          "resumed gradient accumulation matches the original run");
+    check(checkpoint::stored_step(path.string()) == restored.steps(),
+          "header step read matches the checkpoint's own counter without deserialising");
 
     std::ifstream input(path, std::ios::binary);
     const std::vector<char> bytes((std::istreambuf_iterator<char>(input)),
