@@ -71,10 +71,15 @@ if(CHIMERA_ENABLE_CUDA)
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-    # Fat binary covering Pascal (60/61), Volta (70), Turing (75), Ampere (80/86),
-    # Ada (89) and Hopper (90). Narrow it with -DCMAKE_CUDA_ARCHITECTURES=86.
+    # Default fat binary. CUDA 13 dropped Maxwell/Pascal/Volta (sm_50-70), so the
+    # pre-13 list cannot be passed to a 13.x nvcc. Override with
+    # -DCMAKE_CUDA_ARCHITECTURES=<list> or =native either way.
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES "60;61;70;75;80;86;89;90")
+        if(CUDAToolkit_VERSION VERSION_LESS "13.0")
+            set(CMAKE_CUDA_ARCHITECTURES "60;61;70;75;80;86;89;90")
+        else()
+            set(CMAKE_CUDA_ARCHITECTURES "75;80;86;89;90;100;120")
+        endif()
     endif()
 
     add_library(chimera_cuda STATIC
@@ -89,7 +94,7 @@ if(CHIMERA_ENABLE_CUDA)
     )
     target_link_libraries(chimera_cuda PUBLIC CUDA::cudart CUDA::cublas chimera_core)
 
-    # Targeting Pascal (sm_60/61) on purpose; silence NVCC's deprecation notice.
+    # Silence NVCC's deprecation notice for the Pascal targets under CUDA 12.x.
     target_compile_options(chimera_cuda PRIVATE -Wno-deprecated-gpu-targets)
 
     add_executable(chimera_gpu_probe tools/chimera_gpu_probe.cpp)
