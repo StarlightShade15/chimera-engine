@@ -276,8 +276,9 @@ const char* gpu_training_device_name() noexcept {
     char architecture[16] = {0};
     std::snprintf(architecture, sizeof(architecture), "sm_%d%d", prop.major,
                   prop.minor);
+    // Bounded precision: cudaDeviceProp::name is 256 bytes, short_name is not.
     char short_name[160] = {0};
-    std::snprintf(short_name, sizeof(short_name), "%s", prop.name);
+    std::snprintf(short_name, sizeof(short_name), "%.120s", prop.name);
     std::snprintf(name, sizeof(name), "%s (%s)", short_name, architecture);
     return name;
 }
