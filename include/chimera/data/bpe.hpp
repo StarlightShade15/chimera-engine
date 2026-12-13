@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -22,13 +23,44 @@ public:
     static constexpr std::size_t byte_size = 256;
     static constexpr std::size_t max_vocabulary_size = 65536;
 
+    // One unique word and how often it occurs in the training text.
+    struct WordFrequency {
+        std::string_view word;
+        std::uint32_t count = 0;
+    };
+
+    // Split `text` into words: an optional leading space plus the following run of
+    // non-whitespace bytes; any other whitespace byte is its own word. Returns one
+    // entry per unique word in first-seen order. Shared by the CPU and GPU
+    // word-frequency trainers so both count exactly the same pairs.
+    [[nodiscard]] static std::vector<WordFrequency> pretokenize_words(std::string_view text);
+
     BpeTokenizer() = default;
 
     // Greedy BPE training: repeatedly merge the most frequent adjacent pair (ties go to
     // the numerically smallest pair, so the result is reproducible) until the
     // vocabulary reaches `target_vocabulary`. Stops early if no pair repeats.
+    //
+    // This is the whole-corpus reference: one full scan of the symbol sequence per
+    // merge, O(text x vocabulary). Use train_words() unless you need this exact merge
+    // sequence; the GPU trainer in bpe_cuda.cu reproduces it bit for bit.
     [[nodiscard]] static BpeTokenizer train(std::string_view text,
                                             std::size_t target_vocabulary);
+
+    // Word-frequency training, the algorithm real tokenizers use. The corpus is
+    // pre-tokenized into words (an optional leading space plus the following run of
+    // non-whitespace bytes; any other whitespace byte stands alone) and each unique
+    // word is kept once with its frequency. Every merge then counts pairs over the
+    // unique words weighted by frequency, which is O(unique words x length x merges)
+    // instead of O(text x merges): seconds on a 200 MB corpus instead of hours.
+    //
+    // Merges never cross a word boundary, so the learned table differs from train()
+    // on corpora that contain spaces. Both are valid BPE tables and both round-trip
+    // arbitrary bytes exactly. `progress`, if set, is called with (merges_done,
+    // merges_target) every 256 merges.
+    [[nodiscard]] static BpeTokenizer train_words(
+        std::string_view text, std::size_t target_vocabulary,
+        const std::function<void(std::size_t, std::size_t)>& progress = {});
 
     [[nodiscard]] std::size_t vocabulary_size() const noexcept { return byte_size + merges_.size(); }
     [[nodiscard]] std::size_t merge_count() const noexcept { return merges_.size(); }

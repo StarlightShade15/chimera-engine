@@ -433,10 +433,21 @@ attention backward `atomicAdd`ed three times per key, so more threads meant more
 same addresses. That is what the three-pass rewrite removes; until it is measured on the card,
 batch 10 is the setting to keep.
 
-### GPU BPE: measured
+### BPE training: two methods, two backends
 
-`chimera_bpe_gpu --verify` trains the same corpus on both paths and diffs the tokenizer blobs
-byte for byte. GTX 1080 (sm_61), CUDA 12.8.93, 2,000,000-byte slice, vocab 4096, 3840 merges:
+`chimera_bpe_gpu` has two algorithms, each with a host and a device implementation.
+`--backend auto` (the default) selects the GPU only when the binary actually contains
+code for the installed card; otherwise it runs the host path and says why. `--backend
+cpu` and `--backend gpu` force one side. `--verify` trains the host path with the same
+method and diffs the blobs byte for byte.
+
+| method | algorithm | CPU | GPU |
+|---|---|---|---|
+| `word` (default) | pre-tokenize into unique words, count pairs weighted by frequency | yes | yes |
+| `stream` | rescan the whole symbol sequence per merge | yes | yes |
+
+`stream` is the algorithm the original GPU kernels were verified against. GTX 1080
+(sm_61), CUDA 12.8.93, 2,000,000-byte slice, vocab 4096, 3840 merges:
 
 ```
 device              : NVIDIA GeForce GTX 1080 (sm_61)
@@ -448,11 +459,26 @@ round trip          : exact
 ```
 
 **5.6x faster and byte-identical**, including the merge tie-break rule and the wrap-around carry
-between rewrite windows. Extrapolated to the 22.5 MB TinyStories corpus: ~15 min on CPU versus
-~3 min on GPU.
+between rewrite windows. Its cost is the algorithm, not the card: each merge rescans the
+whole sequence, so work stays O(text x vocabulary).
 
-The remaining cost is the algorithm, not the card: each merge still rescans the whole sequence,
-so work stays O(text x vocabulary). Counting runs at roughly 530M atomics/s; the 67 MB histogram
-clear per merge accounts for about 1.3 s of the 14.4 s. Incremental counting (recount only pairs
-adjacent to merge sites) is the change that would take this to seconds, and it applies to the CPU
-path too.
+`word` exists because that cost is avoidable. Pre-tokenizing the corpus turns the merge
+loop into counting over unique words, roughly a million symbol positions for a 200 MB
+corpus instead of 200 million. Measured on the host, single core, 20,971,521-byte
+TinyStories slice, vocab 4096:
+
+```
+word method, CPU (single core):
+  train time          : 52.29 s (3840 merges)
+  bytes per token     : 4.37016
+  round trip          : exact
+```
+
+The GPU `word` path uses the same pre-tokenization and the same merge rule (one atomic
+per symbol weighted by word frequency), and `--backend gpu --verify` compares it against
+the CPU word trainer byte for byte. On a machine whose toolkit supports the card it is
+the fast path; the number above is the CPU floor, not a GPU measurement.
+
+`chimera_bpe` has the same two methods, so a tokenizer can be trained with no CUDA
+toolkit at all. On a 200 MB corpus prefer `--limit-bytes 33554432`: 32 MB is enough to
+estimate 4096 merges and cuts the host runtime proportionally.

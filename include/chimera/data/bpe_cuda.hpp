@@ -33,7 +33,17 @@ struct GpuBpePhases {
                                         std::size_t target_vocabulary,
                                         GpuBpePhases* phases = nullptr);
 
+// Word-frequency method on the device. The host pre-tokenizes the corpus once, then
+// every merge counts over unique words weighted by frequency. Identical merge order
+// to BpeTokenizer::train_words, so the blob matches the CPU word trainer byte for
+// byte. Same 4096-vocabulary ceiling as train_on_gpu; above it the CPU word trainer
+// runs instead and used_gpu stays false.
+[[nodiscard]] BpeTokenizer train_words_on_gpu(std::string_view text,
+                                              std::size_t target_vocabulary,
+                                              GpuBpePhases* phases = nullptr);
+
 [[nodiscard]] bool gpu_training_available() noexcept;
+[[nodiscard]] bool gpu_kernels_available() noexcept;
 [[nodiscard]] const char* gpu_training_device_name() noexcept;
 
 }  // namespace chimera::data

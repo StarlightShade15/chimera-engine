@@ -531,4 +531,248 @@ BpeTokenizer train_on_gpu(std::string_view text, std::size_t target_vocabulary,
     return BpeTokenizer::from_blob(blob.str());
 }
 
+namespace {
+
+// Word-frequency method on the device. The host pre-tokenizes the corpus into unique
+// words with frequencies, so a merge counts over roughly a million symbol positions
+// instead of the whole corpus. One thread per symbol position; each pair is weighted
+// by its word's frequency, which is exactly what the CPU trainer accumulates.
+__global__ void count_word_pairs_kernel(const std::uint32_t* __restrict__ symbols,
+                                        const std::uint32_t* __restrict__ word_of,
+                                        const std::uint32_t* __restrict__ starts,
+                                        const std::uint32_t* __restrict__ lengths,
+                                        const std::uint32_t* __restrict__ frequencies,
+                                        std::uint32_t total,
+                                        std::uint32_t vocabulary,
+                                        std::uint32_t* __restrict__ histogram) {
+    const std::uint32_t stride = gridDim.x * blockDim.x;
+    for (std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < total; i += stride) {
+        const std::uint32_t word = word_of[i];
+        const std::uint32_t position = i - starts[word];
+        if (position + 1U < lengths[word]) {
+            const std::uint32_t key = symbols[i] * vocabulary + symbols[i + 1U];
+            atomicAdd(&histogram[key], frequencies[word]);
+        }
+    }
+}
+
+// One thread per word, sequential inside the word. Words never share storage, so
+// the in-place compaction is safe without synchronization.
+__global__ void apply_word_merge_kernel(std::uint32_t* __restrict__ symbols,
+                                        std::uint32_t* __restrict__ lengths,
+                                        const std::uint32_t* __restrict__ starts,
+                                        std::uint32_t words,
+                                        std::uint32_t left,
+                                        std::uint32_t right,
+                                        std::uint32_t merged) {
+    const std::uint32_t stride = gridDim.x * blockDim.x;
+    for (std::uint32_t word = blockIdx.x * blockDim.x + threadIdx.x; word < words;
+         word += stride) {
+        const std::uint32_t base = starts[word];
+        const std::uint32_t length = lengths[word];
+        std::uint32_t write = 0;
+        for (std::uint32_t read = 0; read < length;) {
+            if (read + 1U < length && symbols[base + read] == left &&
+                symbols[base + read + 1U] == right) {
+                symbols[base + write++] = merged;
+                read += 2U;
+            } else {
+                symbols[base + write++] = symbols[base + read++];
+            }
+        }
+        lengths[word] = write;
+    }
+}
+
+}  // namespace
+
+// True when this binary actually contains code for the installed GPU. A fat binary
+// built by a newer toolkit than the card supports (CUDA 13 targeting Pascal, for
+// example) still answers device queries but every launch fails with
+// cudaErrorNoKernelImageForDevice; probing a kernel catches that up front.
+bool gpu_kernels_available() noexcept {
+    if (!gpu_training_available()) return false;
+    cudaFuncAttributes attributes{};
+    const cudaError_t status =
+        cudaFuncGetAttributes(&attributes, count_word_pairs_kernel);
+    if (status != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
+BpeTokenizer train_words_on_gpu(std::string_view text, std::size_t target_vocabulary,
+                                GpuBpePhases* phases) {
+    const auto started = std::chrono::steady_clock::now();
+    if (phases != nullptr) *phases = GpuBpePhases{};
+
+    if (text.empty()) {
+        throw std::invalid_argument("BPE training text must not be empty");
+    }
+    if (target_vocabulary <= BpeTokenizer::byte_size ||
+        target_vocabulary > BpeTokenizer::max_vocabulary_size) {
+        throw std::invalid_argument("BPE target vocabulary is out of range");
+    }
+    if (!gpu_training_available()) {
+        throw std::runtime_error("no CUDA device available for GPU BPE training");
+    }
+    // Dense histogram is vocab^2 counters; beyond 4096 that exceeds 1 GB, so the
+    // CPU trainer keeps correctness instead of thrashing VRAM.
+    if (target_vocabulary > 4096) {
+        BpeTokenizer tokenizer = BpeTokenizer::train_words(text, target_vocabulary);
+        if (phases != nullptr) {
+            phases->total = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - started)
+                                .count();
+            phases->merges = static_cast<int>(tokenizer.merge_count());
+            phases->used_gpu = false;
+        }
+        return tokenizer;
+    }
+
+    const auto unique = BpeTokenizer::pretokenize_words(text);
+    if (unique.empty()) {
+        throw std::invalid_argument("BPE training text must not be empty");
+    }
+    std::size_t total_symbols = 0;
+    for (const auto& entry : unique) total_symbols += entry.word.size();
+    if (total_symbols >= 0xffffffffULL) {
+        throw std::runtime_error("corpus is too large for 32-bit symbol indexing");
+    }
+
+    std::vector<std::uint32_t> symbols;
+    std::vector<std::uint32_t> word_of;
+    symbols.reserve(total_symbols);
+    word_of.reserve(total_symbols);
+    std::vector<std::uint32_t> starts(unique.size());
+    std::vector<std::uint32_t> lengths(unique.size());
+    std::vector<std::uint32_t> frequencies(unique.size());
+    for (std::size_t word = 0; word < unique.size(); ++word) {
+        starts[word] = static_cast<std::uint32_t>(symbols.size());
+        lengths[word] = static_cast<std::uint32_t>(unique[word].word.size());
+        frequencies[word] = unique[word].count;
+        for (const char raw : unique[word].word) {
+            symbols.push_back(static_cast<std::uint32_t>(static_cast<unsigned char>(raw)));
+            word_of.push_back(static_cast<std::uint32_t>(word));
+        }
+    }
+
+    const auto vocabulary = static_cast<std::uint32_t>(target_vocabulary);
+    const std::size_t total_pairs = static_cast<std::size_t>(vocabulary) * vocabulary;
+    const std::uint32_t words = static_cast<std::uint32_t>(unique.size());
+    const int sms = multiprocessor_count();
+    const int apply_blocks = static_cast<int>((words + 255U) / 256U);
+
+    std::uint32_t* device_symbols = nullptr;
+    std::uint32_t* device_word_of = nullptr;
+    std::uint32_t* device_starts = nullptr;
+    std::uint32_t* device_lengths = nullptr;
+    std::uint32_t* device_frequencies = nullptr;
+    std::uint32_t* histogram = nullptr;
+    unsigned long long* best = nullptr;
+
+    check(cudaMalloc(&device_symbols, symbols.size() * sizeof(std::uint32_t)), "malloc symbols");
+    check(cudaMalloc(&device_word_of, word_of.size() * sizeof(std::uint32_t)), "malloc words");
+    check(cudaMalloc(&device_starts, starts.size() * sizeof(std::uint32_t)), "malloc starts");
+    check(cudaMalloc(&device_lengths, lengths.size() * sizeof(std::uint32_t)), "malloc lengths");
+    check(cudaMalloc(&device_frequencies, frequencies.size() * sizeof(std::uint32_t)),
+          "malloc frequencies");
+    check(cudaMalloc(&histogram, total_pairs * sizeof(std::uint32_t)), "malloc histogram");
+    check(cudaMalloc(&best, sizeof(unsigned long long)), "malloc best");
+
+    check(cudaMemcpy(device_symbols, symbols.data(), symbols.size() * sizeof(std::uint32_t),
+                     cudaMemcpyHostToDevice), "copy symbols");
+    check(cudaMemcpy(device_word_of, word_of.data(), word_of.size() * sizeof(std::uint32_t),
+                     cudaMemcpyHostToDevice), "copy words");
+    check(cudaMemcpy(device_starts, starts.data(), starts.size() * sizeof(std::uint32_t),
+                     cudaMemcpyHostToDevice), "copy starts");
+    check(cudaMemcpy(device_lengths, lengths.data(), lengths.size() * sizeof(std::uint32_t),
+                     cudaMemcpyHostToDevice), "copy lengths");
+    check(cudaMemcpy(device_frequencies, frequencies.data(),
+                     frequencies.size() * sizeof(std::uint32_t), cudaMemcpyHostToDevice),
+          "copy frequencies");
+
+    cudaEvent_t mark[3];
+    for (auto& event : mark) check(cudaEventCreate(&event), "event");
+
+    auto elapsed = [&](int from, int to) {
+        float milliseconds = 0.0f;
+        check(cudaEventSynchronize(mark[to]), "sync");
+        check(cudaEventElapsedTime(&milliseconds, mark[from], mark[to]), "elapsed");
+        return static_cast<double>(milliseconds) / 1000.0;
+    };
+
+    double counting = 0.0;
+    double compacting = 0.0;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> merges;
+    merges.reserve(target_vocabulary - BpeTokenizer::byte_size);
+
+    while (BpeTokenizer::byte_size + merges.size() < target_vocabulary) {
+        check(cudaEventRecord(mark[0]), "record");
+        check(cudaMemsetAsync(histogram, 0, total_pairs * sizeof(std::uint32_t)),
+              "clear histogram");
+        count_word_pairs_kernel<<<kCountBlocks, 256>>>(
+            device_symbols, device_word_of, device_starts, device_lengths,
+            device_frequencies, static_cast<std::uint32_t>(symbols.size()),
+            vocabulary, histogram);
+        check(cudaGetLastError(), "count_word_pairs");
+        check(cudaMemsetAsync(best, 0, sizeof(unsigned long long)), "clear best");
+        argmax_kernel<<<256, kThreads>>>(histogram, total_pairs, best);
+        check(cudaGetLastError(), "argmax");
+        unsigned long long packed = 0;
+        check(cudaMemcpy(&packed, best, sizeof(packed), cudaMemcpyDeviceToHost), "read best");
+        check(cudaEventRecord(mark[1]), "record");
+
+        if (packed == 0ULL) break;
+        if (static_cast<std::uint32_t>(packed >> 32) < 2U) break;
+
+        const std::uint32_t index = ~static_cast<std::uint32_t>(packed & 0xffffffffULL);
+        const std::uint32_t left = index / vocabulary;
+        const std::uint32_t right = index % vocabulary;
+        const std::uint32_t merged =
+            static_cast<std::uint32_t>(BpeTokenizer::byte_size + merges.size());
+        merges.emplace_back(left, right);
+
+        apply_word_merge_kernel<<<apply_blocks, 256>>>(device_symbols, device_lengths,
+                                                       device_starts, words, left, right,
+                                                       merged);
+        check(cudaGetLastError(), "apply_word_merge");
+        check(cudaEventRecord(mark[2]), "record");
+
+        counting += elapsed(0, 1);
+        compacting += elapsed(1, 2);
+    }
+
+    for (auto& event : mark) cudaEventDestroy(event);
+
+    check(cudaFree(best), "free");
+    check(cudaFree(histogram), "free");
+    check(cudaFree(device_frequencies), "free");
+    check(cudaFree(device_lengths), "free");
+    check(cudaFree(device_starts), "free");
+    check(cudaFree(device_word_of), "free");
+    check(cudaFree(device_symbols), "free");
+
+    if (phases != nullptr) {
+        phases->counting = counting;
+        phases->compacting = compacting;
+        phases->total = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                      started)
+                            .count();
+        phases->merges = static_cast<int>(merges.size());
+        phases->windows = apply_blocks;
+        phases->multiprocessors = sms;
+        phases->used_gpu = true;
+    }
+
+    std::ostringstream blob;
+    blob << "chimera-bpe 1\n"
+         << (BpeTokenizer::byte_size + merges.size()) << ' ' << merges.size() << '\n';
+    for (const auto& merge : merges) {
+        blob << merge.first << ' ' << merge.second << '\n';
+    }
+    return BpeTokenizer::from_blob(blob.str());
+}
+
 }  // namespace chimera::data

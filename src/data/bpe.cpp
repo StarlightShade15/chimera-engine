@@ -14,7 +14,87 @@ std::uint64_t pair_key(std::uint32_t left, std::uint32_t right) {
     return (static_cast<std::uint64_t>(left) << 32) | static_cast<std::uint64_t>(right);
 }
 
+// Open-addressing counter for (left,right) pairs. std::unordered_map is several
+// times slower here because clear() frees every node and the next merge
+// reallocates them; this keeps one flat table and resets only touched slots.
+class PairCounts {
+public:
+    void reserve(std::size_t expected) {
+        std::size_t size = 64;
+        while (size < expected * 2) size <<= 1;
+        keys_.assign(size, 0);
+        values_.assign(size, 0);
+        touched_.reserve(expected < 64 ? 64 : expected);
+        mask_ = size - 1;
+    }
+
+    void clear() noexcept {
+        for (const std::uint32_t slot : touched_) keys_[slot] = 0;
+        touched_.clear();
+    }
+
+    void add(std::uint64_t key, std::uint32_t weight) {
+        const std::uint64_t stored = key + 1;  // 0 marks an empty slot
+        std::size_t slot = static_cast<std::size_t>(key * 0x9E3779B97F4A7C15ULL) & mask_;
+        while (true) {
+            const std::uint64_t current = keys_[slot];
+            if (current == 0) {
+                keys_[slot] = stored;
+                values_[slot] = weight;
+                touched_.push_back(static_cast<std::uint32_t>(slot));
+                return;
+            }
+            if (current == stored) {
+                values_[slot] += weight;
+                return;
+            }
+            slot = (slot + 1) & mask_;
+        }
+    }
+
+    template <typename Function>
+    void for_each(Function&& function) const {
+        for (const std::uint32_t slot : touched_) {
+            function(keys_[slot] - 1, values_[slot]);
+        }
+    }
+
+private:
+    std::vector<std::uint64_t> keys_;
+    std::vector<std::uint32_t> values_;
+    std::vector<std::uint32_t> touched_;
+    std::size_t mask_ = 0;
+};
+
 } // namespace
+
+std::vector<BpeTokenizer::WordFrequency> BpeTokenizer::pretokenize_words(
+    std::string_view text) {
+    std::vector<WordFrequency> words;
+    words.reserve(1U << 16);
+    std::unordered_map<std::string_view, std::size_t> index;
+    index.reserve(1U << 16);
+
+    const auto is_space = [](char raw) {
+        return raw == ' ' || raw == '\n' || raw == '\r' || raw == '\t' || raw == '\v' ||
+               raw == '\f';
+    };
+
+    for (std::size_t i = 0; i < text.size();) {
+        const std::size_t start = i;
+        if (text[i] == ' ') ++i;
+        if (i < text.size() && !is_space(text[i])) {
+            while (i < text.size() && !is_space(text[i])) ++i;
+        } else {
+            i = start + 1;
+        }
+        const std::string_view word = text.substr(start, i - start);
+        const auto [entry, inserted] = index.emplace(word, words.size());
+        if (inserted) words.push_back(WordFrequency{word, 1});
+        else ++words[entry->second].count;
+    }
+    return words;
+}
 
 BpeTokenizer BpeTokenizer::train(std::string_view text, std::size_t target_vocabulary) {
     if (text.empty()) throw std::invalid_argument("BPE training text must not be empty");
@@ -72,6 +152,94 @@ BpeTokenizer BpeTokenizer::train(std::string_view text, std::size_t target_vocab
         }
         symbols.resize(write);
     }
+    tokenizer.rebuild();
+    return tokenizer;
+}
+
+BpeTokenizer BpeTokenizer::train_words(
+    std::string_view text, std::size_t target_vocabulary,
+    const std::function<void(std::size_t, std::size_t)>& progress) {
+    if (text.empty()) throw std::invalid_argument("BPE training text must not be empty");
+    if (target_vocabulary <= byte_size) {
+        throw std::invalid_argument("BPE target vocabulary must exceed the 256 byte ids");
+    }
+    if (target_vocabulary > max_vocabulary_size) {
+        throw std::invalid_argument("BPE target vocabulary exceeds the supported maximum");
+    }
+
+    const auto frequencies = pretokenize_words(text);
+
+    struct Word {
+        std::vector<std::uint32_t> symbols;
+        std::uint32_t frequency = 0;
+    };
+
+    std::vector<Word> words;
+    words.reserve(frequencies.size());
+    std::size_t symbol_count = 0;
+    for (const auto& entry : frequencies) {
+        Word word;
+        word.frequency = entry.count;
+        word.symbols.reserve(entry.word.size());
+        for (const char raw : entry.word) {
+            word.symbols.push_back(static_cast<std::uint32_t>(static_cast<unsigned char>(raw)));
+        }
+        symbol_count += word.symbols.size();
+        words.push_back(std::move(word));
+    }
+
+    BpeTokenizer tokenizer;
+    tokenizer.merges_.reserve(target_vocabulary - byte_size);
+    const std::size_t merge_target = target_vocabulary - byte_size;
+    PairCounts counts;
+    counts.reserve(symbol_count);
+
+    while (tokenizer.merges_.size() < merge_target) {
+        counts.clear();
+        for (const auto& word : words) {
+            for (std::size_t i = 0; i + 1 < word.symbols.size(); ++i) {
+                counts.add(pair_key(word.symbols[i], word.symbols[i + 1]), word.frequency);
+            }
+        }
+
+        std::uint64_t best_key = 0;
+        std::uint64_t best_count = 0;
+        bool found = false;
+        counts.for_each([&](std::uint64_t key, std::uint32_t count) {
+            if (!found || count > best_count || (count == best_count && key < best_key)) {
+                best_key = key;
+                best_count = count;
+                found = true;
+            }
+        });
+        // Same stopping rule as the stream trainer: a pair seen once compresses
+        // nothing, so stop instead of padding the vocabulary with dead merges.
+        if (!found || best_count < 2) break;
+
+        const auto left = static_cast<std::uint32_t>(best_key >> 32);
+        const auto right = static_cast<std::uint32_t>(best_key & 0xffffffffULL);
+        const auto merged = static_cast<std::uint32_t>(byte_size + tokenizer.merges_.size());
+        tokenizer.merges_.push_back(Merge{left, right});
+
+        for (auto& word : words) {
+            std::size_t write = 0;
+            for (std::size_t read = 0; read < word.symbols.size();) {
+                if (read + 1 < word.symbols.size() && word.symbols[read] == left &&
+                    word.symbols[read + 1] == right) {
+                    word.symbols[write++] = merged;
+                    read += 2;
+                } else {
+                    word.symbols[write++] = word.symbols[read++];
+                }
+            }
+            word.symbols.resize(write);
+        }
+
+        if (progress && tokenizer.merges_.size() % 256 == 0) {
+            progress(tokenizer.merges_.size(), merge_target);
+        }
+    }
+
     tokenizer.rebuild();
     return tokenizer;
 }

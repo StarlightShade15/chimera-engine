@@ -1048,6 +1048,26 @@ void test_bpe_tokenizer() {
 
     const auto again = data::BpeTokenizer::train(text, 320);
     check(again.to_blob() == tokenizer.to_blob(), "BPE training is deterministic");
+
+    const auto word_trained = data::BpeTokenizer::train_words(text, 320);
+    check(word_trained.vocabulary_size() > 256,
+          "word-frequency BPE grows the vocabulary");
+    check(word_trained.decode(word_trained.encode(text)) == text,
+          "word-frequency BPE round trips the training text");
+    check(word_trained.to_blob() == data::BpeTokenizer::train_words(text, 320).to_blob(),
+          "word-frequency BPE training is deterministic");
+    bool leading_space_only = true;
+    for (std::uint32_t id = 256; id < word_trained.vocabulary_size(); ++id) {
+        const std::string piece = word_trained.decode(std::vector<std::uint32_t>{id});
+        const auto space = piece.find(' ');
+        if (space != std::string::npos && space != 0) leading_space_only = false;
+    }
+    check(leading_space_only, "word-frequency merges never span a space");
+
+    const std::string spaced = "  hello   world\n\nnext\tline  ";
+    const auto spaced_tokenizer = data::BpeTokenizer::train_words(spaced, 300);
+    check(spaced_tokenizer.decode(spaced_tokenizer.encode(spaced)) == spaced,
+          "word-frequency BPE round trips leading, repeated and trailing whitespace");
     const auto restored = data::BpeTokenizer::from_blob(tokenizer.to_blob());
     check(restored.vocabulary_size() == tokenizer.vocabulary_size() &&
               restored.encode(text) == ids,
