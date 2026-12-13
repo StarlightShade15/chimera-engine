@@ -322,6 +322,11 @@ BpeTokenizer train_on_gpu(std::string_view text, std::size_t target_vocabulary,
     const std::size_t initial_length = host.size();
     const int initial_blocks =
         static_cast<int>((initial_length + kChunk - 1) / kChunk);
+    // Kernel blocks cover whole 1024-symbol windows, so the last block can touch
+    // up to kChunk-1 elements past `length`. These two arrays are indexed by
+    // absolute position without a bounds check (that is what keeps the scans
+    // branch-free), so they are sized to the padded window count instead.
+    const std::size_t padded = static_cast<std::size_t>(initial_blocks) * kChunk;
     const int sms = multiprocessor_count();
 
     std::uint32_t* buffer_a = nullptr;
@@ -339,8 +344,8 @@ BpeTokenizer train_on_gpu(std::string_view text, std::size_t target_vocabulary,
     check(cudaMalloc(&buffer_a, initial_length * sizeof(std::uint32_t)), "malloc a");
     check(cudaMalloc(&buffer_b, initial_length * sizeof(std::uint32_t)), "malloc b");
     check(cudaMalloc(&histogram, total_pairs * sizeof(std::uint32_t)), "malloc histogram");
-    check(cudaMalloc(&matched, initial_length), "malloc matched");
-    check(cudaMalloc(&selected, initial_length), "malloc selected");
+    check(cudaMalloc(&matched, padded), "malloc matched");
+    check(cudaMalloc(&selected, padded), "malloc selected");
     check(cudaMalloc(&best, sizeof(unsigned long long)), "malloc best");
     check(cudaMalloc(&last_anchor, initial_blocks * sizeof(long long)), "malloc anchors");
     check(cudaMalloc(&carry_anchor, initial_blocks * sizeof(long long)), "malloc carry");
