@@ -43,6 +43,7 @@ struct Options {
     std::size_t sequence = 32;
     std::size_t steps = 50;
     std::size_t checkpoint_every = 0;
+    std::size_t report_every = 0;
     std::size_t arena_mb = 1024;
     float learning_rate = 3.0e-4F;
     float weight_decay = 0.0F;
@@ -138,6 +139,7 @@ void usage() {
         << "  --seed N              model initialisation seed (default 1)\n"
         << "  --checkpoint path     checkpoint file to write and resume from\n"
         << "  --checkpoint-every N  save every N steps\n"
+        << "  --report-every N      print a progress line every N steps (default 10)\n"
         << "  --resume              continue from --checkpoint\n"
         << "  --save                write --checkpoint at the end\n"
         << "  --check               diff one step against the CPU autograd tape and exit\n"
@@ -179,6 +181,8 @@ Options parse(int argc, char** argv) {
             options.steps = std::stoull(next(i));
         } else if (flag == "--checkpoint-every") {
             options.checkpoint_every = std::stoull(next(i));
+        } else if (flag == "--report-every") {
+            options.report_every = std::stoull(next(i));
         } else if (flag == "--arena-mb") {
             options.arena_mb = std::stoull(next(i));
         } else if (flag == "--lr") {
@@ -506,7 +510,9 @@ int main(int argc, char** argv) {
                 gpu.optimizer_step() * static_cast<std::uint64_t>(options.batch * options.sequence);
         }
         std::size_t skipped = 0;
-        const std::size_t report_every = options.steps > 200 ? 10 : 1;
+        const std::size_t report_every =
+            options.report_every != 0 ? options.report_every
+                                      : (options.steps > 200 ? 10 : 1);
 
         while (gpu.optimizer_step() < options.steps) {
             const auto batch = chimera::data::next_batch(*corpus, cursor, options.batch,
