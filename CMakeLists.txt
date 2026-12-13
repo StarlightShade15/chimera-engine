@@ -81,15 +81,19 @@ if(CHIMERA_ENABLE_CUDA)
         src/backend/cuda/allocator.cu
         src/backend/cuda/blas.cu
         src/backend/cuda/elementwise.cu
+        src/data/bpe_cuda.cu
     )
     target_include_directories(chimera_cuda PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
-    target_link_libraries(chimera_cuda PUBLIC CUDA::cudart CUDA::cublas)
+    target_link_libraries(chimera_cuda PUBLIC CUDA::cudart CUDA::cublas chimera_core)
 
     # Targeting Pascal (sm_60/61) on purpose; silence NVCC's deprecation notice.
     target_compile_options(chimera_cuda PRIVATE -Wno-deprecated-gpu-targets)
 
     add_executable(chimera_gpu_probe tools/chimera_gpu_probe.cpp)
     target_link_libraries(chimera_gpu_probe PRIVATE chimera_cuda)
+
+    add_executable(chimera_bpe_gpu tools/chimera_bpe_gpu.cpp)
+    target_link_libraries(chimera_bpe_gpu PRIVATE chimera_cuda)
 endif()
