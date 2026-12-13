@@ -206,7 +206,12 @@ const char* gpu_training_device_name() noexcept {
     if (name[0] != '\0') return name;
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return "unknown";
-    std::snprintf(name, sizeof(name), "%s (sm_%d%d)", prop.name, prop.major, prop.minor);
+    char architecture[16] = {0};
+    std::snprintf(architecture, sizeof(architecture), "sm_%d%d", prop.major,
+                  prop.minor);
+    char short_name[160] = {0};
+    std::snprintf(short_name, sizeof(short_name), "%s", prop.name);
+    std::snprintf(name, sizeof(name), "%s (%s)", short_name, architecture);
     return name;
 }
 
