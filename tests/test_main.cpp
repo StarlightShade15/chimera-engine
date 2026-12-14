@@ -869,6 +869,44 @@ void test_checkpoint_roundtrip_and_resume() {
     std::filesystem::remove(path);
 }
 
+void test_adamw_update_algebra() {
+    // The GPU kernel precomputes 1/bias and does the bias correction in fp32 because a
+    // double divide costs 32 issue slots on Pascal. That is only sound if the two
+    // spellings agree, so this pins the algebra.
+    constexpr float beta1 = 0.9F;
+    constexpr float beta2 = 0.999F;
+    constexpr float epsilon = 1.0e-8F;
+    constexpr float learning_rate = 3.0e-4F;
+    constexpr float weight_decay = 0.01F;
+    for (int step = 1; step <= 40; ++step) {
+        const double bias1 = 1.0 - std::pow(static_cast<double>(beta1), step);
+        const double bias2 = 1.0 - std::pow(static_cast<double>(beta2), step);
+        const float inverse_bias1 = static_cast<float>(1.0 / bias1);
+        const float inverse_bias2 = static_cast<float>(1.0 / bias2);
+        for (int trial = 0; trial < 16; ++trial) {
+            const float g = 0.01F * static_cast<float>((trial * 37 + step) % 29) - 0.14F;
+            const float value = 0.5F - 0.01F * static_cast<float>(trial);
+            const float first = 0.3F * g;
+            const float second = 0.7F * g * g + 1.0e-6F;
+
+            const double m_hat = static_cast<double>(first) / bias1;
+            const double v_hat = static_cast<double>(second) / bias2;
+            const float reference =
+                value - learning_rate *
+                            (static_cast<float>(m_hat / (std::sqrt(v_hat) + epsilon)) +
+                             weight_decay * value);
+
+            const float update =
+                first * inverse_bias1 / (std::sqrt(second * inverse_bias2) + epsilon);
+            const float fast = value - learning_rate * (update + weight_decay * value);
+
+            const double scale = std::max(1.0e-6, std::fabs(static_cast<double>(reference)));
+            check(std::fabs(static_cast<double>(fast) - reference) / scale < 2.0e-6,
+                  "precomputed inverse-bias AdamW matches the double reference");
+        }
+    }
+}
+
 void test_autograd_and_adamw_training() {
     using namespace chimera;
     const auto features = tensor::Tensor::from_vector({4, 2}, {
@@ -1440,12 +1478,12 @@ int main() {
     test_attention_selection_and_kv_cache();
     test_cached_decode_matches_full_forward();
     test_byte_tokenizer_and_text_corpus();
-    test_bpe_tokenizer();
-    test_token_dataset();
+    test_bpe_tokenizer();    test_token_dataset();
     test_dtype_encoding();
     test_quantization();
     test_thread_pool();
     test_autograd_finite_differences();
+    test_adamw_update_algebra();
     test_autograd_and_adamw_training();
     test_trainable_forward_matches_inference();
     test_trainable_gradient_check();

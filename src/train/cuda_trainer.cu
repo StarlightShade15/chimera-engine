@@ -747,15 +747,20 @@ __global__ void deltanet_forward_kernel(float* out, float* history,
         const float decay_gate = dsigmoid(decay_raw[gate_row]);
 
         float prediction = 0.0F;
+        // Eight independent loads in flight: this loop is a dependent chain of shared
+        // reads, and with one warp per block there is no other warp to hide the latency.
+#pragma unroll 8
         for (int di = 0; di < head_dim; ++di) {
             prediction += normalized_k[di] * state[di * head_dim + dv];
         }
         const float correction = beta_gate * (values[base + dv] - prediction);
+#pragma unroll 8
         for (int di = 0; di < head_dim; ++di) {
             float& recurrent = state[di * head_dim + dv];
             recurrent = decay_gate * recurrent + normalized_k[di] * correction;
         }
         float result = 0.0F;
+#pragma unroll 8
         for (int di = 0; di < head_dim; ++di) {
             result += normalized_q[di] * state[di * head_dim + dv];
         }
@@ -853,6 +858,7 @@ __global__ void deltanet_backward_kernel(
 
         float prediction = 0.0F;
         if (previous_global != nullptr) {
+#pragma unroll 8
             for (int di = 0; di < head_dim; ++di) {
                 prediction += normalized_k[di] * previous[di * pitch + dv];
             }
@@ -860,6 +866,7 @@ __global__ void deltanet_backward_kernel(
         residual[dv] = values[base + dv] - prediction;
 
         float result = 0.0F;
+#pragma unroll 8
         for (int di = 0; di < head_dim; ++di) {
             result += normalized_q[di] * current[di * pitch + dv];
         }
@@ -871,11 +878,13 @@ __global__ void deltanet_backward_kernel(
                               (gate_probability +
                                gate_value * gate_probability * (1.0F - gate_probability));
 
+#pragma unroll 8
         for (int di = 0; di < head_dim; ++di) {
             adjoint[di * pitch + dv] += normalized_q[di] * dy[dv];
         }
 
         float total = 0.0F;
+#pragma unroll 8
         for (int di = 0; di < head_dim; ++di) {
             total += adjoint[di * pitch + dv] * normalized_k[di];
         }
@@ -967,6 +976,7 @@ __global__ void deltanet_backward_kernel(
         }
         d_values[base + dv] += dr[dv];
 
+#pragma unroll 8
         for (int di = 0; di < head_dim; ++di) {
             adjoint[di * pitch + dv] =
                 decay_gate * adjoint[di * pitch + dv] - normalized_k[di] * dr[dv];
@@ -1073,21 +1083,57 @@ __global__ void residual_mix_single_backward_kernel(float* d_base, float* d_a,
     }
 }
 
+// float4 body plus a scalar tail. The double-precision divide and sqrt in the obvious
+// version cost 32 FP32-issue slots each on GP104, which is most of the 1.7 ms this took
+// for 6M parameters; AdamW in fp32 with precomputed 1/bias is the same optimizer and a
+// memory-bound kernel.
 __global__ void adamw_kernel(float* value, float* first, float* second, const float* grad,
                              std::size_t count, float learning_rate, float beta1,
-                             float beta2, float epsilon, float weight_decay, double bias1,
-                             double bias2) {
+                             float beta2, float epsilon, float weight_decay,
+                             float inverse_bias1, float inverse_bias2) {
     const std::size_t stride =
         static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < count; i += stride) {
+    const auto update = [&](std::size_t i) {
         const float g = grad[i];
-        first[i] = beta1 * first[i] + (1.0F - beta1) * g;
-        second[i] = beta2 * second[i] + (1.0F - beta2) * g * g;
-        const double m_hat = static_cast<double>(first[i]) / bias1;
-        const double v_hat = static_cast<double>(second[i]) / bias2;
-        const float update = static_cast<float>(m_hat / (sqrt(v_hat) + epsilon));
-        value[i] -= learning_rate * (update + weight_decay * value[i]);
+        const float m = beta1 * first[i] + (1.0F - beta1) * g;
+        const float v = beta2 * second[i] + (1.0F - beta2) * g * g;
+        first[i] = m;
+        second[i] = v;
+        const float step = m * inverse_bias1 / (sqrtf(v * inverse_bias2) + epsilon);
+        value[i] -= learning_rate * (step + weight_decay * value[i]);
+    };
+    const std::size_t vectors = count / 4;
+    const float4* grad4 = reinterpret_cast<const float4*>(grad);
+    float4* value4 = reinterpret_cast<float4*>(value);
+    float4* first4 = reinterpret_cast<float4*>(first);
+    float4* second4 = reinterpret_cast<float4*>(second);
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < vectors; i += stride) {
+        const float4 g = grad4[i];
+        float4 m = first4[i];
+        float4 v = second4[i];
+        float4 w = value4[i];
+        const auto one = [&](float gi, float& mi, float& vi, float& wi) {
+            const float nm = beta1 * mi + (1.0F - beta1) * gi;
+            const float nv = beta2 * vi + (1.0F - beta2) * gi * gi;
+            wi -= learning_rate *
+                  (nm * inverse_bias1 / (sqrtf(nv * inverse_bias2) + epsilon) +
+                   weight_decay * wi);
+            mi = nm;
+            vi = nv;
+        };
+        one(g.x, m.x, v.x, w.x);
+        one(g.y, m.y, v.y, w.y);
+        one(g.z, m.z, v.z, w.z);
+        one(g.w, m.w, v.w, w.w);
+        first4[i] = m;
+        second4[i] = v;
+        value4[i] = w;
+    }
+    for (std::size_t i = vectors * 4 + static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                          threadIdx.x;
+         i < count; i += stride) {
+        update(i);
     }
 }
 
@@ -1095,19 +1141,34 @@ __global__ void grad_stats_kernel(const float* data, std::size_t count, double* 
                                   int* nonfinite) {
     const std::size_t stride =
         static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    double local = 0.0;
+    // Accumulate in float per thread: the double version ran at 1/32 issue rate on GP104
+    // and, worse, every block then contended on one atomicAdd. The block total is still
+    // widened to double before the atomic.
+    float local = 0.0F;
     int bad = 0;
+    const std::size_t vectors = count / 4;
+    const float4* data4 = reinterpret_cast<const float4*>(data);
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < count; i += stride) {
-        const float value = data[i];
-        const bool finite_value = value >= -FLT_MAX && value <= FLT_MAX;
+         i < vectors; i += stride) {
+        const float4 v = data4[i];
+        const bool finite_value = v.x >= -FLT_MAX && v.x <= FLT_MAX &&
+                                  v.y >= -FLT_MAX && v.y <= FLT_MAX &&
+                                  v.z >= -FLT_MAX && v.z <= FLT_MAX &&
+                                  v.w >= -FLT_MAX && v.w <= FLT_MAX;
         if (!finite_value) {
             bad = 1;
         } else {
-            local += static_cast<double>(value) * value;
+            local += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
     }
-    if (local != 0.0) atomicAdd(sum, local);
+    for (std::size_t i = vectors * 4 + static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                          threadIdx.x;
+         i < count; i += stride) {
+        const float value = data[i];
+        if (!(value >= -FLT_MAX && value <= FLT_MAX)) bad = 1;
+        else local += value * value;
+    }
+    if (local != 0.0F) atomicAdd(sum, static_cast<double>(local));
     if (bad != 0) atomicExch(nonfinite, 1);
 }
 
@@ -2059,10 +2120,13 @@ double CudaTrainer::Impl::gradient_norm(bool* finite) {
 }
 
 void CudaTrainer::Impl::update(float learning_rate, double bias1, double bias2) {
+    const float inverse_bias1 = static_cast<float>(1.0 / bias1);
+    const float inverse_bias2 = static_cast<float>(1.0 / bias2);
     for (auto& entry : params) {
         adamw_kernel<<<blocks_for(entry.count), kThreads>>>(
             entry.value, entry.first, entry.second, entry.grad, entry.count, learning_rate,
-            cfg.beta1, cfg.beta2, cfg.epsilon, cfg.weight_decay, bias1, bias2);
+            cfg.beta1, cfg.beta2, cfg.epsilon, cfg.weight_decay, inverse_bias1,
+            inverse_bias2);
     }
     check(cudaGetLastError(), "adamw launch");
     check(cudaDeviceSynchronize(), "adamw");

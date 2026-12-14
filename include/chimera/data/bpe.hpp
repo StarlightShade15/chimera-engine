@@ -90,8 +90,21 @@ private:
     [[nodiscard]] std::uint32_t rank_of(std::uint32_t left, std::uint32_t right) const;
     void rebuild();
 
+    // Open-addressed rank table. Encoding probes this once per symbol and the trainer
+    // once per symbol per merge, so the node-based map it replaces was a cache miss on
+    // every token; a flat table of the same size stays in L2.
+    struct RankTable {
+        std::vector<std::uint64_t> keys;    // pair_key + 1; 0 marks an empty slot
+        std::vector<std::uint32_t> values;
+        std::size_t mask = 0;
+
+        void reset(std::size_t entries);
+        void insert(std::uint64_t key, std::uint32_t rank);
+        [[nodiscard]] std::uint32_t find(std::uint64_t key) const;
+    };
+
     std::vector<Merge> merges_;
-    std::unordered_map<std::uint64_t, std::uint32_t> ranks_;
+    RankTable ranks_;
     std::vector<std::string> pieces_;
 };
 

@@ -245,14 +245,13 @@ BpeTokenizer BpeTokenizer::train_words(
 }
 
 void BpeTokenizer::rebuild() {
-    ranks_.clear();
-    ranks_.reserve(merges_.size());
+    ranks_.reset(merges_.size());
     for (std::size_t index = 0; index < merges_.size(); ++index) {
         const auto& merge = merges_[index];
         if (merge.left >= byte_size + index || merge.right >= byte_size + index) {
             throw std::invalid_argument("BPE merge refers to a token that does not exist yet");
         }
-        ranks_.emplace(pair_key(merge.left, merge.right), static_cast<std::uint32_t>(index));
+        ranks_.insert(pair_key(merge.left, merge.right), static_cast<std::uint32_t>(index));
     }
     pieces_.assign(byte_size, std::string());
     for (std::size_t byte = 0; byte < byte_size; ++byte) {
@@ -263,9 +262,36 @@ void BpeTokenizer::rebuild() {
     }
 }
 
+void BpeTokenizer::RankTable::reset(std::size_t entries) {
+    std::size_t size = 64;
+    while (size < entries * 2 + 1) size <<= 1;
+    keys.assign(size, 0);
+    values.assign(size, kNoRank);
+    mask = size - 1;
+}
+
+void BpeTokenizer::RankTable::insert(std::uint64_t key, std::uint32_t rank) {
+    const std::uint64_t stored = key + 1;
+    std::size_t slot = static_cast<std::size_t>(key * 0x9E3779B97F4A7C15ULL) & mask;
+    while (keys[slot] != 0 && keys[slot] != stored) slot = (slot + 1) & mask;
+    keys[slot] = stored;
+    values[slot] = rank;
+}
+
+std::uint32_t BpeTokenizer::RankTable::find(std::uint64_t key) const {
+    if (keys.empty()) return kNoRank;
+    const std::uint64_t stored = key + 1;
+    std::size_t slot = static_cast<std::size_t>(key * 0x9E3779B97F4A7C15ULL) & mask;
+    while (true) {
+        const std::uint64_t current = keys[slot];
+        if (current == stored) return values[slot];
+        if (current == 0) return kNoRank;
+        slot = (slot + 1) & mask;
+    }
+}
+
 std::uint32_t BpeTokenizer::rank_of(std::uint32_t left, std::uint32_t right) const {
-    const auto it = ranks_.find(pair_key(left, right));
-    return it == ranks_.end() ? kNoRank : it->second;
+    return ranks_.find(pair_key(left, right));
 }
 
 bool BpeTokenizer::tokens_avoid(char byte) const {
