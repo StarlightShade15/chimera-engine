@@ -216,6 +216,14 @@ int main(int argc, char** argv) {
                   << (options.kv_capacity == 0 ? config.context_length : options.kv_capacity) << '\n'
                   << "  sampling            : temperature " << options.temperature
                   << ", top-k " << options.top_k << ", seed " << options.seed << '\n';
+        const std::size_t capacity =
+            options.kv_capacity == 0 ? config.context_length : options.kv_capacity;
+        const std::size_t trained =
+            std::max(config.context_length, config.target_context_length);
+        if (capacity > trained) {
+            std::cerr << "  note                : trained on " << trained
+                      << " positions; text beyond that is extrapolation\n";
+        }
 
         std::cout << options.prompt;
         std::cout.flush();

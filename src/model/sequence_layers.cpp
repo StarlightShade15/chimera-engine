@@ -438,8 +438,9 @@ tensor::Tensor SparseGqaAttention::forward_step(const tensor::Tensor& input, KvC
         cache.head_dim() != config_.head_dim) {
         throw std::invalid_argument("KV cache shape does not match the attention layer");
     }
-    if (position >= std::max(config_.context_length, config_.target_context_length)) {
-        throw std::out_of_range("decode position exceeds the configured context length");
+    if (position >= cache.capacity()) {
+        throw std::out_of_range(
+            "decode position exceeds the KV cache capacity; raise the cache size");
     }
     const auto kv_width = config_.kv_heads * config_.head_dim;
     auto queries = query_.forward(input);

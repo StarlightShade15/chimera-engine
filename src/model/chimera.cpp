@@ -248,7 +248,12 @@ tensor::Tensor ChimeraModel::forward_step(const std::vector<std::uint32_t>& toke
     if (state.batch != batch || state.position.size() != batch || state.recent.size() != batch) {
         throw std::invalid_argument("decode state batch does not match the token batch");
     }
-    const auto limit = std::max(config_.context_length, config_.target_context_length);
+    // The blocking limit is the KV cache, not the training context: the cache is a ring
+    // buffer and the attention layer skips positions it has already evicted, so a larger
+    // --kv-capacity can legitimately run past the length the model was trained on.
+    const auto limit = state.caches.empty()
+                           ? std::max(config_.context_length, config_.target_context_length)
+                           : state.caches.front().capacity();
     const auto position = state.position[0];
     for (std::size_t row = 0; row < batch; ++row) {
         if (tokens[row] >= config_.vocab_size) {

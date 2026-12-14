@@ -966,6 +966,21 @@ void test_cached_decode_matches_full_forward() {
         (void)model.forward_step({static_cast<std::uint32_t>(config.vocab_size)}, state);
     }, "decode rejects an out-of-vocabulary token");
 
+    // A bigger KV cache than the trained context must keep decoding: the cache is a ring
+    // and the attention layer drops evicted positions instead of reading stale slots.
+    auto long_state = model.make_decode_state(1, 40);
+    bool ran_past_context = true;
+    for (int position = 0; position < 36; ++position) {
+        try {
+            (void)model.forward_step({static_cast<std::uint32_t>(position % 8)}, long_state);
+        } catch (const std::exception&) {
+            ran_past_context = false;
+            break;
+        }
+    }
+    check(ran_past_context && long_state.position[0] == 36,
+          "decode runs past the trained context when the KV cache is larger");
+
     auto batch_state = model.make_decode_state(2, 0);
     const std::vector<std::vector<std::uint32_t>> batch_ids = {{1, 4, 2}, {6, 0, 3}};
     const auto batch_full = model.forward(batch_ids);
