@@ -796,9 +796,11 @@ __global__ void deltanet_backward_kernel(
 
     extern __shared__ float shared[];
     float* adjoint = shared;                        // this lane's column of dS
-    float* current = adjoint + head_dim * pitch;
-    float* previous = current + head_dim * pitch;
-    float* normalized_q = previous + head_dim * pitch;
+    float* state_a = adjoint + head_dim * pitch;
+    float* state_b = state_a + head_dim * pitch;
+    float* buffers[2] = {state_a, state_b};
+    int current_slot = 0;
+    float* normalized_q = state_b + head_dim * pitch;
     float* normalized_k = normalized_q + head_dim;
     float* residual = normalized_k + head_dim;
     float* dy = residual + head_dim;
@@ -810,6 +812,17 @@ __global__ void deltanet_backward_kernel(
     float* gate_gamma = gate_beta + head_dim;
 
     for (int di = 0; di < head_dim; ++di) adjoint[di * pitch + dv] = 0.0F;
+    // S_{length-1} is the first state the backward needs, and it becomes S_pos for the
+    // next iteration, so stage it once before the loop.
+    {
+        const std::size_t block_base =
+            (static_cast<std::size_t>(b) * heads + head) * sequence;
+        const float* last_global = history + (block_base + length - 1) * state_size;
+#pragma unroll 8
+        for (int di = 0; di < head_dim; ++di) {
+            state_a[di * pitch + dv] = last_global[di * head_dim + dv];
+        }
+    }
     __syncthreads();
 
     const int width = heads * head_dim;
@@ -822,9 +835,12 @@ __global__ void deltanet_backward_kernel(
 
         const std::size_t block_base =
             (static_cast<std::size_t>(b) * heads + head) * sequence;
-        const float* current_global = history + (block_base + pos) * state_size;
-        const float* previous_global =
-            pos == 0 ? nullptr : history + (block_base + pos - 1) * state_size;
+        const bool has_previous = pos > 0;
+        // S_pos is already in the buffer the previous iteration left behind, so only
+        // S_{pos-1} is read: the backward touches each state once instead of twice, which
+        // is 67 MB per layer per step at batch 8.
+        float* current = buffers[current_slot];
+        float* previous = buffers[1 - current_slot];
 
         float squares_q = 0.0F;
         float squares_k = 0.0F;
@@ -841,13 +857,9 @@ __global__ void deltanet_backward_kernel(
         normalized_q[dv] = queries[base + dv] * scale_q;
         normalized_k[dv] = keys[base + dv] * scale_k;
 
-        // Stage both states in shared: the row-wise products below then read them without
-        // touching global memory again, which is what made the one-thread version slow.
-#pragma unroll 8
-        for (int di = 0; di < head_dim; ++di) {
-            current[di * pitch + dv] = current_global[di * head_dim + dv];
-        }
-        if (previous_global != nullptr) {
+        // Stage S_{pos-1} into the other buffer while this iteration reads S_pos.
+        if (has_previous) {
+            const float* previous_global = history + (block_base + pos - 1) * state_size;
 #pragma unroll 8
             for (int di = 0; di < head_dim; ++di) {
                 previous[di * pitch + dv] = previous_global[di * head_dim + dv];
@@ -856,7 +868,7 @@ __global__ void deltanet_backward_kernel(
         __syncthreads();
 
         float prediction = 0.0F;
-        if (previous_global != nullptr) {
+        if (has_previous) {
 #pragma unroll 8
             for (int di = 0; di < head_dim; ++di) {
                 prediction += normalized_k[di] * previous[di * pitch + dv];
@@ -903,7 +915,7 @@ __global__ void deltanet_backward_kernel(
         // 33 parallel ones.
         const float beta_partial = residual[dv] * total;
         float gamma_partial = 0.0F;
-        if (previous_global != nullptr) {
+        if (has_previous) {
             for (int di = 0; di < head_dim; ++di) {
                 gamma_partial += adjoint[di * pitch + dv] * previous[di * pitch + dv];
             }
@@ -916,7 +928,7 @@ __global__ void deltanet_backward_kernel(
                 sum_residual += adjoint[dv * pitch + d] * residual[d];
             }
             float sum_k = sum_residual * beta_gate;
-            if (previous_global != nullptr) {
+            if (has_previous) {
                 for (int d = 0; d < head_dim; ++d) {
                     sum_k -= previous[dv * pitch + d] * dr[d];
                 }
@@ -942,7 +954,7 @@ __global__ void deltanet_backward_kernel(
 
         if (dv == 0) {
             d_beta[gate_row] += gate_beta[0] * beta_gate * (1.0F - beta_gate);
-            if (previous_global != nullptr) {
+            if (has_previous) {
                 d_decay[gate_row] +=
                     gate_gamma[0] * decay_gate * (1.0F - decay_gate);
             }
@@ -978,6 +990,7 @@ __global__ void deltanet_backward_kernel(
             adjoint[di * pitch + dv] =
                 decay_gate * adjoint[di * pitch + dv] - normalized_k[di] * dr[dv];
         }
+        current_slot ^= 1;
         __syncthreads();
     }
 }
