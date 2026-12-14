@@ -1,5 +1,12 @@
 # Chimera design notes and implementation roadmap
 
+> **Status: historical design record.** This file preserves the original architecture audit and
+> milestone plan. It is accurate about the CPU design, but its implementation-status statements
+> predate the CUDA work: a device-resident trainer, GPU BPE and a CPU decode optimisation pass
+> now exist. For the current state read `docs/handover/MASTER_PROJECT_SUMMARY.md`; for exact
+> geometry read `docs/handover/ARCHITECTURE_SPECIFICATION.md`. Where this file and the handover
+> documents disagree, the handover documents and the code are authoritative.
+
 This document records the architecture audit, explicit decisions where the brief leaves details open, and implementation status. The CPU FP32 tensor core, the forward CPU model path for the configured Chimera components, a CPU FP32 autograd/training path (backward passes, AdamW, accumulation, clipping, schedules, checkpoints), byte and BPE tokenizers, memory-mapped CTOK token shards, a weighted fixed-window dataset API, a bounded KV cache and streaming generation are implemented and tested. The token-shard dataset API is not integrated into the training CLI. CUDA, hybrid/offloaded execution, quantized caches, inference serving and HTTP APIs remain plans, not claims of implemented support.
 
 ## Architecture arithmetic
@@ -187,7 +194,9 @@ registry matches the ledger, a 4-token forward pass is finite, and the final RMS
 RMS 0.999998. FP32 parameter storage is 2.46 GiB; parameters + gradients + both AdamW moments
 are 9.84 GiB before activations.
 
-There is still no CUDA backend, so this geometry cannot be trained on a rented GPU with the
-current code. On CPU the per-token cost scales with parameters: the measured 6M text run
-(~50 tokens/s) extrapolates to roughly 0.4-0.5 tokens/s at 660M, i.e. days per 100k tokens.
-CUDA kernels and BF16 are the prerequisite for a real 600M run.
+**Correction (this statement was true when written, and is not any more):** there is now a CUDA
+backend with a device-resident trainer, and the 6M geometry has trained on rented Pascal cards. At
+600M the geometry has still only been forward-executed on the CPU; the practical blocker is that
+parameters + gradients + both AdamW moments are 9.84 GiB before activations, so a 16 GiB card is
+the realistic minimum and there is no BF16 or sharding path. The CPU extrapolation below describes
+the host path only.

@@ -24,17 +24,20 @@ KV cache with eviction, and token-at-a-time streaming generation (`chimera_gener
 checkpointed tokenizer. CTOK dataset mixtures and validation are not yet wired into the training
 CLI.
 
-**CUDA backend (phase 1, off by default):** a caching device allocator, pinned host memory,
-cuBLAS FP32 matmul, and add/scale/SiLU/GELU/sum/softmax/RMSNorm kernels written without
-warp-synchronous primitives so Pascal (sm_60/61) through Hopper (sm_90) all work. `chimera_gpu_probe`
-validates every kernel against a CPU reference and reports GFLOP/s. This is the foundation only:
-Tensor ops are not yet device-dispatched, and no model layer runs on the GPU yet.
+**CUDA backend (build-gated, off by default):** a caching device allocator, pinned host memory,
+cuBLAS FP32 matmul, elementwise/reduction kernels, GPU BPE training, and a **device-resident
+training path** (`src/train/cuda_trainer.cu`) with hand-written forward and backward kernels for
+DeltaNet, sparse GQA, Engram, the controller, RoPE, convolution and AdamW. It is a second
+implementation of the maths, not a device backend for the host autograd tape, and
+`chimera_gpu_train --check` diffs one step against the tape before any run. `chimera_gpu_probe`
+validates every standalone kernel against a CPU reference and reports GFLOP/s.
 
-**Not implemented yet:** GPU device dispatch for `Tensor` and the autograd tape, GPU DeltaNet /
-attention / Engram / optimizer kernels, hybrid/offloaded execution, BF16/FP16 mixed precision,
-quantized compute kernels, quantized/paged KV cache, HTTP/OpenAI API, model conversion, activation
-checkpointing, sparse Engram optimizer state, per-group optimizer settings, and training-CLI
-integration for CTOK shards and dataset mixtures. The training loop is CPU FP32 only.
+**Not implemented yet:** GPU device dispatch for `Tensor` and the autograd tape, a GPU
+**inference/decode** path (`chimera_generate` is CPU FP32), hybrid/offloaded execution,
+BF16/FP16 mixed precision, quantized compute kernels wired into the model, quantized/paged KV
+cache, an LR schedule in the GPU trainer, batched/continuous inference, HTTP/OpenAI API, model
+conversion, activation checkpointing, sparse Engram optimizer state, per-group optimizer settings,
+and training-CLI integration for CTOK shards and dataset mixtures.
 
 ## Requirements
 
@@ -136,11 +139,13 @@ AdamW moments are 9.84 GiB **before** activations.
 
 ### Can the 600M model be trained on rented GPUs?
 
-Not with this codebase today. There is no CUDA backend, so a rented GPU has nothing to execute;
-the only working path is CPU FP32. Cost per token scales with parameters: the 6M text run below
-ran at ~50 tokens/s, which extrapolates to roughly 0.4-0.5 tokens/s at 660M on the same CPU —
-days per 100k tokens. A real 600M run needs Milestone 4 (CUDA + BF16 kernels) first, and a CPU
-smoke run needs at least 16 GB RAM for parameters/optimizer state plus activation memory.
+Not yet, but the blocker is memory and tuning, not the absence of a GPU path. The device trainer
+exists and trained the 6M model end to end. At 600M, parameters + gradients + both AdamW moments
+are 9.84 GiB **before** activations (the DeltaNet adjoint history adds ~360 MiB at batch 2 x 32),
+so an 11 GiB card is the theoretical floor and a 16 GiB card is the practical minimum. There is no
+BF16, sharding or gradient checkpointing to reduce that, and the 600M geometry has never been
+forward-executed on a GPU. CPU decode is 345-480 tokens/s at 6M; the 3-6 tokens/s figure at 660M
+is a bandwidth calculation, not a measurement.
 
 ### Measured results on this machine (12-core CPU, FP32, no GPU)
 
@@ -160,7 +165,7 @@ smoke-test numbers, not a pretraining result and not a claim about the 660M mode
 
 ## Testing
 
-`tests/test_main.cpp` runs 810 checks covering tensor storage/views, broadcasting, softmax edge
+`tests/test_main.cpp` runs 2,104 checks covering tensor storage/views, broadcasting, softmax edge
 cases, RMSNorm, matmul (scalar/parallel/non-contiguous), the DeltaNet streaming-state contract
 against an independent scalar reference, sparse-attention causality, Engram hashing against an
 independent reference, the parameter ledger, autograd finite differences, a **whole-model
@@ -171,10 +176,18 @@ file rejection.
 
 ## Documentation
 
-See [docs/architecture.md](docs/architecture.md) for the architecture audit, the specified
-DeltaNet recurrence, the Engram collision strategy, the tensor/device abstraction, the
-memory-manager design, the backward-pass derivations, the checkpoint layout, known limitations,
-and the roadmap.
+The **handover set** is the current authority and answers “what is Chimera, what works, what was
+measured, what is still open”:
+
+- [docs/handover/MASTER_PROJECT_SUMMARY.md](docs/handover/MASTER_PROJECT_SUMMARY.md) — start here
+- [docs/handover/ARCHITECTURE_SPECIFICATION.md](docs/handover/ARCHITECTURE_SPECIFICATION.md) — exact geometry, tensors, equations, memory
+- [docs/handover/ENGINEERING_REQUIREMENTS.md](docs/handover/ENGINEERING_REQUIREMENTS.md) — engine, kernels, build, verification
+- [docs/handover/TRAINING_PLAN.md](docs/handover/TRAINING_PLAN.md) — data, tokenizer, hyperparameters, hardware
+- [docs/handover/ROADMAP.md](docs/handover/ROADMAP.md) — staged plan with acceptance tests
+- [docs/handover/DECISIONS_AND_OPEN_QUESTIONS.md](docs/handover/DECISIONS_AND_OPEN_QUESTIONS.md) — confirmed decisions, rejected ideas, unknowns
+
+[docs/architecture.md](docs/architecture.md) is the original design audit and is kept as a
+historical record (it carries a banner saying so).
 
 ## CUDA backend
 
@@ -186,8 +199,9 @@ cmake --build build-gpu -j
 ./build-gpu/chimera_gpu_probe
 ```
 
-The default fat binary targets `60;61;70;75;80;86;89;90`. Narrow it to your card to cut build
-time substantially:
+The default fat binary under a pre-13 toolkit targets `60;61;70;75;80;86;89;90`; CUDA 13 removes
+Maxwell/Pascal/Volta, so CMake switches to a 75+ list (see `CMakeLists.txt`). Narrow the list to
+your card to cut build time substantially:
 
 ```sh
 cmake -S . -B build-gpu -DCMAKE_BUILD_TYPE=Release -DCHIMERA_ENABLE_CUDA=ON \
@@ -363,7 +377,7 @@ Documented limits:
 * the DeltaNet adjoint needs every intermediate state, i.e.
   `batch * heads * sequence * head_dim^2` floats per DeltaNet layer. At 6M with batch 8
   and sequence 128 that is 32 MiB per DeltaNet layer (160 MiB across the five of them);
-  at 600M with batch 2 and sequence 32 it is 40 MiB per DeltaNet layer (720 MiB across
+  at 600M with batch 2 and sequence 32 it is 20 MiB per DeltaNet layer (360 MiB across
   eighteen);
 * the attention backward is three passes rather than one, because the one-pass form has each
   thread own a whole head vector and `atomicAdd` its way into `dq`/`dk`/`dv`: three atomics per
@@ -372,7 +386,8 @@ Documented limits:
   (10.8 ms at 1024 tokens, 34.4 ms at 1920), which is contention and not arithmetic. The three
   passes write probabilities and softmax gradients densely as `[b][head][i][j]` and then gather,
   so no element is written twice and each 32-float vector read is one coalesced transaction. The
-  dense buffers cost `batch * heads * sequence^2 * 8` bytes (7.8 MiB per layer at batch 10 x 128)
+  dense buffers cost `batch * heads * sequence * max_keys * 8` bytes (5 MiB per layer at batch
+  10 x 128, where `max_keys` is 64 at the 6M geometry)
   and are allocated once, outside the arena;
 * the arena holds every activation and both backward scratch regions. The 6M run below needs a
   little under 0.5 GiB at batch 8 x sequence 128, so the default 1 GiB is enough; the 600M

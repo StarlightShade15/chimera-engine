@@ -15,8 +15,8 @@ namespace chimera::data {
 
 // Byte-level tokenizer: the token id is the byte value (0..255), so no trained
 // vocabulary is needed and arbitrary UTF-8 input round trips exactly. This is what the
-// engine trains on when a text file is supplied; a learned BPE tokenizer is not
-// implemented.
+// engine trains on when no BPE blob is supplied; BpeTokenizer is the learned
+// alternative and is what the recorded text runs used.
 class ByteTokenizer {
 public:
     static constexpr std::size_t vocabulary_size = 256;
