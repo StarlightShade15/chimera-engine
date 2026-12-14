@@ -19,10 +19,16 @@ struct TrainingConfig {
     ScheduleType schedule = ScheduleType::Constant;
     double minimum_learning_rate = 0.0;
     std::uint64_t warmup_steps = 0;
-    // Total steps of the decay, counted from step 0. 0 means "no decay" (constant after
-    // warmup). The schedule is evaluated from the absolute step, so resuming mid-run
-    // reproduces exactly the learning rate the uninterrupted run would have used.
+    // Length of the decay in updates, counted from `schedule_origin`. 0 means "no decay"
+    // (constant after warmup). The schedule is evaluated from the absolute step, so
+    // resuming mid-run reproduces exactly the learning rate the uninterrupted run would
+    // have used.
     std::uint64_t total_steps = 0;
+    // Global step at which the schedule's local step 0 sits. Set this to the resume step
+    // for a fine-tune: a cosine fine-tune started at step 1000 with origin 1000 and
+    // total_steps 100 begins at the peak and ends at the floor. Default 0 preserves the
+    // original "schedule starts at step 0" behaviour.
+    std::uint64_t schedule_origin = 0;
     float beta1 = 0.9F;
     float beta2 = 0.999F;
     float epsilon = 1.0e-8F;
@@ -38,6 +44,11 @@ struct TrainingConfig {
 struct Batch {
     std::vector<std::vector<std::uint32_t>> inputs;
     std::vector<std::vector<std::int64_t>> targets;
+    // Optional per-target loss weights aligned with `targets`: 0 on a prompt token,
+    // 1 on a supervised token. The data loader fills this from the chat template;
+    // an empty vector keeps the original "every target counts" behaviour. Masking is
+    // done here, at the data/batch layer, so the loss never inspects token text.
+    std::vector<std::vector<float>> loss_mask;
 };
 
 struct StepReport {

@@ -16,6 +16,8 @@
 // arithmetic grid stops at two-digit plus one-digit, so the two-digit plus two-digit
 // items test generalisation rather than recall.
 
+#include "chimera/data/chat.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -632,11 +634,14 @@ struct Record {
     std::vector<std::pair<std::string, std::string>> turns;  // role, content
 };
 
-// The exact template chimera_generate feeds at eval time; keep the two in step.
+// The exact template chimera_generate feeds at eval time; the corpus loader's loss
+// mask classifies lines with the same constants from chimera/data/chat.hpp.
 std::string render(const Record& record) {
     std::string text;
     for (const auto& turn : record.turns) {
-        text += turn.first == "user" ? "User: " : "Assistant: ";
+        const auto prefix = turn.first == "user" ? chimera::data::kChatUserPrefix
+                                                 : chimera::data::kChatAssistantPrefix;
+        text.append(prefix.data(), prefix.size());
         text += turn.second;
         text += '\n';
     }

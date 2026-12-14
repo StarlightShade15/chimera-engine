@@ -294,7 +294,7 @@ Value Tape::sum(Value input) {
 }
 
 Value Tape::cross_entropy(Value logits, std::span<const std::int64_t> targets,
-                          std::int64_t ignore_index) {
+                          std::int64_t ignore_index, std::span<const float> weights) {
     if (logits.tape_ != this) throw std::invalid_argument("autograd value does not belong to this tape");
     const auto logits_id = logits.node_;
     const auto input = node(logits).value;
@@ -304,12 +304,28 @@ Value Tape::cross_entropy(Value logits, std::span<const std::int64_t> targets,
     const auto rows = input.shape()[0];
     const auto classes = input.shape()[1];
     const auto x = input.data();
+    const bool weighted = !weights.empty();
+    if (weighted && weights.size() != rows) {
+        throw std::invalid_argument("cross entropy weights must contain one value per row");
+    }
+    if (weighted) {
+        for (const auto weight : weights) {
+            if (!std::isfinite(weight) || weight < 0.0F) {
+                throw std::invalid_argument("cross entropy weights must be finite and non-negative");
+            }
+        }
+    }
     std::size_t valid_rows = 0;
     double loss_sum = 0.0;
+    double weight_sum = 0.0;
     std::vector<float> probabilities(rows * classes, 0.0F);
+    std::vector<float> row_weight(rows, weighted ? 0.0F : 1.0F);
     for (std::size_t row = 0; row < rows; ++row) {
         if (targets[row] == ignore_index) continue;
         if (targets[row] < 0 || static_cast<std::uint64_t>(targets[row]) >= classes) throw std::out_of_range("cross entropy target is outside class range");
+        const float weight = weighted ? weights[row] : 1.0F;
+        row_weight[row] = weight;
+        if (weight == 0.0F) continue;
         const auto start = row * classes;
         float maximum = -std::numeric_limits<float>::infinity();
         for (std::size_t col = 0; col < classes; ++col) {
@@ -322,22 +338,37 @@ Value Tape::cross_entropy(Value logits, std::span<const std::int64_t> targets,
             denominator += probabilities[start + col];
         }
         for (std::size_t col = 0; col < classes; ++col) probabilities[start + col] /= static_cast<float>(denominator);
-        loss_sum += static_cast<double>(maximum) + std::log(denominator) - x[start + static_cast<std::size_t>(targets[row])];
+        loss_sum += static_cast<double>(weight) *
+                    (static_cast<double>(maximum) + std::log(denominator) -
+                     x[start + static_cast<std::size_t>(targets[row])]);
+        weight_sum += weight;
         ++valid_rows;
     }
-    if (valid_rows == 0) throw std::invalid_argument("cross entropy batch contains no non-ignored targets");
-    const float loss = static_cast<float>(loss_sum / static_cast<double>(valid_rows));
+    if (!weighted && valid_rows == 0) {
+        throw std::invalid_argument("cross entropy batch contains no non-ignored targets");
+    }
+    // A mask can legitimately select nothing in a window. The loss is then zero with a
+    // zero gradient, not a NaN and not an error: the caller's accumulation group keeps
+    // its slot and contributes nothing.
+    const float loss = weight_sum > 0.0
+        ? static_cast<float>(loss_sum / weight_sum)
+        : 0.0F;
     return append(tensor::Tensor::scalar(loss), node(logits).requires_gradient,
         [this, logits_id, targets = std::vector<std::int64_t>(targets.begin(), targets.end()),
-         probabilities = std::move(probabilities), rows, classes, valid_rows, ignore_index](const tensor::Tensor& gradient) {
-            if (!nodes_[logits_id].requires_gradient) return;
-            const float upstream = gradient.value_linear(0) / static_cast<float>(valid_rows);
+         probabilities = std::move(probabilities), row_weight = std::move(row_weight),
+         rows, classes, weight_sum, ignore_index](const tensor::Tensor& gradient) {
+            if (!nodes_[logits_id].requires_gradient || weight_sum <= 0.0) return;
+            const float upstream = gradient.value_linear(0) / static_cast<float>(weight_sum);
             auto result = tensor::Tensor::zeros({rows, classes});
             auto dx = result.mutable_data();
             for (std::size_t row = 0; row < rows; ++row) {
                 if (targets[row] == ignore_index) continue;
-                for (std::size_t col = 0; col < classes; ++col) dx[row * classes + col] = probabilities[row * classes + col];
-                dx[row * classes + static_cast<std::size_t>(targets[row])] -= 1.0F;
+                const float weight = row_weight[row];
+                if (weight == 0.0F) continue;
+                for (std::size_t col = 0; col < classes; ++col) {
+                    dx[row * classes + col] = weight * probabilities[row * classes + col];
+                }
+                dx[row * classes + static_cast<std::size_t>(targets[row])] -= weight;
             }
             for (auto& value : dx) value *= upstream;
             accumulate(nodes_[logits_id].gradient, result);

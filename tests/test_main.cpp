@@ -4,6 +4,7 @@
 #include "chimera/core/thread_pool.hpp"
 #include "chimera/data/dataset.hpp"
 #include "chimera/data/bytegram.hpp"
+#include "chimera/data/chat.hpp"
 #include "chimera/data/text.hpp"
 #include "chimera/model/model.hpp"
 #include "chimera/quantization/quantize.hpp"
@@ -12,6 +13,7 @@
 #include "chimera/train/trainer.hpp"
 #include "chimera/training/optimizer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <exception>
@@ -724,6 +726,160 @@ void test_trainable_gradient_check() {
           "gradient check exercised non-trivial parameter gradients");
 }
 
+void test_prompt_loss_mask() {
+    using namespace chimera;
+    const auto config = tiny_config();
+    const std::vector<std::vector<std::uint32_t>> inputs = {
+        {1, 3, 4, 2, 5}, {2, 1, 5, 7, 3}};
+    const std::vector<std::vector<std::int64_t>> targets = {
+        {3, 4, 2, 5, 6}, {1, 5, 7, 3, 4}};
+    const auto token_loss = [](const tensor::Tensor& logits, std::size_t row,
+                               std::size_t target) {
+        const auto classes = logits.shape()[1];
+        float maximum = -std::numeric_limits<float>::infinity();
+        for (std::size_t col = 0; col < classes; ++col) {
+            maximum = std::max(maximum, logits.at2(row, col));
+        }
+        double denominator = 0.0;
+        for (std::size_t col = 0; col < classes; ++col) {
+            denominator += std::exp(static_cast<double>(logits.at2(row, col) - maximum));
+        }
+        return static_cast<double>(maximum) + std::log(denominator) -
+               logits.at2(row, target);
+    };
+
+    // Same weights and batch, once unmasked and once with the first two targets of row
+    // 0 (the user's question) excluded.
+    train::TrainableChimera unmasked_model(config, 1234);
+    autograd::Tape unmasked_tape;
+    auto unmasked = unmasked_model.forward(unmasked_tape, inputs, targets);
+    const auto unmasked_loss = unmasked.loss.data().value_linear(0);
+    unmasked_tape.backward(unmasked.loss);
+
+    const std::vector<std::vector<float>> mask = {{0, 0, 1, 1, 1}, {1, 1, 1, 1, 1}};
+    train::TrainableChimera masked_model(config, 1234);
+    autograd::Tape masked_tape;
+    auto masked = masked_model.forward(masked_tape, inputs, targets, false, mask);
+    const auto masked_loss = masked.loss.data().value_linear(0);
+    masked_tape.backward(masked.loss);
+
+    double manual = 0.0;
+    std::size_t supervised = 0;
+    for (std::size_t b = 0; b < inputs.size(); ++b) {
+        for (std::size_t pos = 0; pos < inputs[b].size(); ++pos) {
+            if (mask[b][pos] == 0.0F) continue;
+            manual += token_loss(masked.logits.data(), b * inputs[b].size() + pos,
+                                 static_cast<std::size_t>(targets[b][pos]));
+            ++supervised;
+        }
+    }
+    check(supervised == 8, "the fixture supervises eight of ten targets");
+    near(masked_loss, static_cast<float>(manual / static_cast<double>(supervised)), 2.0e-5F,
+         "masked loss is the mean over supervised targets only");
+    check(std::abs(masked_loss - unmasked_loss) > 1.0e-5F,
+          "masking the question tokens changes the reported loss");
+
+    // A fully masked row must contribute neither loss nor gradient: compare against a
+    // batch that contains only the surviving row.
+    const std::vector<std::vector<float>> row_mask = {
+        {0, 0, 0, 0, 0}, {1, 1, 1, 1, 1}};
+    train::TrainableChimera row_model(config, 1234);
+    autograd::Tape row_tape;
+    auto row_masked = row_model.forward(row_tape, inputs, targets, false, row_mask);
+    const auto row_loss = row_masked.loss.data().value_linear(0);
+    row_tape.backward(row_masked.loss);
+
+    train::TrainableChimera subset_model(config, 1234);
+    autograd::Tape subset_tape;
+    auto subset = subset_model.forward(subset_tape, {inputs[1]}, {targets[1]});
+    const auto subset_loss = subset.loss.data().value_linear(0);
+    subset_tape.backward(subset.loss);
+
+    near(row_loss, subset_loss, 2.0e-6F,
+         "a fully masked row leaves the loss equal to the surviving row's");
+    check(row_masked.parameters.size() == subset.parameters.size(),
+          "masked and subset forwards expose the same parameter list");
+    if (row_masked.parameters.size() == subset.parameters.size()) {
+        double worst = 0.0;
+        double scale = 0.0;
+        for (std::size_t i = 0; i < subset.parameters.size(); ++i) {
+            const auto masked_gradient = row_masked.parameters[i].grad().data();
+            const auto subset_gradient = subset.parameters[i].grad().data();
+            check(masked_gradient.size() == subset_gradient.size(),
+                  "masked and subset gradients have the same size");
+            for (std::size_t j = 0; j < subset_gradient.size(); ++j) {
+                worst = std::max(worst, static_cast<double>(
+                    std::abs(masked_gradient[j] - subset_gradient[j])));
+                scale = std::max(scale, static_cast<double>(std::abs(subset_gradient[j])));
+            }
+        }
+        check(scale > 0.0 && worst <= 2.0e-5,
+              "a fully masked row contributes no gradient to any parameter");
+    }
+
+    // The unmasked run must differ: otherwise the previous checks would pass even if the
+    // mask were ignored. The loss normaliser differs too, so compare per-parameter.
+    double difference = 0.0;
+    for (std::size_t i = 0; i < row_masked.parameters.size(); ++i) {
+        const auto unmasked_gradient = unmasked.parameters[i].grad().data();
+        const auto masked_gradient = row_masked.parameters[i].grad().data();
+        for (std::size_t j = 0; j < masked_gradient.size(); ++j) {
+            difference = std::max(difference, static_cast<double>(
+                std::abs(unmasked_gradient[j] - masked_gradient[j])));
+        }
+    }
+    check(difference > 1.0e-6, "dropping a row changes at least one parameter gradient");
+
+    // All-zero mask: zero loss, finite zero gradients, and a Trainer step that leaves
+    // every parameter untouched instead of producing NaN.
+    train::TrainableChimera zero_model(config, 77);
+    autograd::Tape zero_tape;
+    const std::vector<std::vector<float>> zero_mask(2, std::vector<float>(5, 0.0F));
+    auto zero = zero_model.forward(zero_tape, inputs, targets, false, zero_mask);
+    check(zero.loss.data().value_linear(0) == 0.0F,
+          "an all-zero mask produces an exactly zero loss");
+    zero_tape.backward(zero.loss);
+    bool finite = true;
+    bool zero_gradient = true;
+    for (const auto& value : zero.parameters) {
+        for (const auto entry : value.grad().data()) {
+            finite = finite && std::isfinite(entry);
+            zero_gradient = zero_gradient && entry == 0.0F;
+        }
+    }
+    check(finite && zero_gradient,
+          "an all-zero mask produces finite zero gradients, not NaN");
+
+    train::TrainableChimera driver_model(config, 99);
+    train::TrainingConfig training;
+    training.learning_rate = 1.0e-3F;
+    training.weight_decay = 0.0F;
+    training.gradient_accumulation = 2;
+    train::Trainer trainer(driver_model, training);
+    std::vector<std::vector<float>> before;
+    for (const auto& parameter : driver_model.parameters()) {
+        before.push_back(parameter->value.to_vector());
+    }
+    const train::Batch empty_batch{inputs, targets, zero_mask};
+    const auto first = trainer.accumulate(empty_batch);
+    check(!first.updated && first.loss == 0.0 && !first.skipped_nonfinite,
+          "a zero-mask microbatch is finite and waits for its accumulation group");
+    const auto second = trainer.accumulate(empty_batch);
+    check(second.updated && second.gradient_norm == 0.0,
+          "a full group of zero-mask microbatches performs a zero-gradient update");
+    bool unchanged = true;
+    bool all_finite = true;
+    for (std::size_t i = 0; i < driver_model.parameters().size(); ++i) {
+        const auto now = driver_model.parameters()[i]->value.to_vector();
+        for (std::size_t j = 0; j < now.size(); ++j) {
+            unchanged = unchanged && now[j] == before[i][j];
+            all_finite = all_finite && std::isfinite(now[j]);
+        }
+    }
+    check(unchanged && all_finite,
+          "an all-zero mask cannot move a parameter or produce NaN");
+}
+
 void test_learning_rate_schedule_endpoints() {
     using namespace chimera::train;
     const LearningRateSchedule linear({ScheduleType::Linear, 1.0, 0.2, 0, 5});
@@ -754,6 +910,31 @@ void test_learning_rate_schedule_endpoints() {
     throws([] {
         (void)LearningRateSchedule({ScheduleType::Cosine, 1.0, 0.1, 4, 4});
     }, "learning-rate schedule rejects warmup that consumes the full horizon");
+
+    // A fine-tune resumed at step 1000 with a 100-update cosine and origin 1000: the
+    // first update is the peak, the last is the floor, and steps before the origin do
+    // not wrap around. Without the origin this schedule sits at the floor throughout.
+    const LearningRateSchedule naive({ScheduleType::Cosine, 1.0, 0.1, 0, 100});
+    near(static_cast<float>(naive.at(1000)), 0.1F, 1.0e-7F,
+         "a step-0 schedule is already at the floor at step 1000");
+    const LearningRateSchedule resumed({ScheduleType::Cosine, 1.0, 0.1, 0, 100, 1000});
+    near(static_cast<float>(resumed.at(0)), 1.0F, 1.0e-7F,
+         "origin schedule clamps to its first value before the origin");
+    near(static_cast<float>(resumed.at(999)), 1.0F, 1.0e-7F,
+         "origin schedule holds its first value immediately before the origin");
+    near(static_cast<float>(resumed.at(1000)), 1.0F, 1.0e-7F,
+         "origin schedule starts at the peak on the resume step");
+    near(static_cast<float>(resumed.at(1099)), 0.1F, 1.0e-7F,
+         "origin schedule reaches the floor on its final update");
+
+    // Warmup counts from the origin too, so the ramp is not skipped by the resume.
+    const LearningRateSchedule resumed_warmup({ScheduleType::Cosine, 1.0, 0.1, 10, 100, 1000});
+    near(static_cast<float>(resumed_warmup.at(1000)), 0.1F, 1.0e-7F,
+         "origin schedule's warmup starts at peak/warmup on the resume step");
+    near(static_cast<float>(resumed_warmup.at(1009)), 1.0F, 1.0e-7F,
+         "origin schedule's warmup reaches the peak ten updates later");
+    near(static_cast<float>(resumed_warmup.at(1099)), 0.1F, 1.0e-7F,
+         "warmup plus decay still ends at the floor at the horizon");
 }
 
 void test_nonfinite_training_batch_discards_accumulation_group() {
@@ -1107,6 +1288,81 @@ void test_byte_tokenizer_and_text_corpus() {
     std::filesystem::remove(path);
 }
 
+void test_chat_loss_mask_rendering() {
+    using namespace chimera;
+    using namespace chimera::data;
+    // The exact template chimera_sft_build emits, including the blank line between
+    // records and a trailing newline.
+    const std::string text =
+        "User: Hi?\nAssistant: Hello.\n\nUser: Bye?\nAssistant: Bye.\n";
+    const auto masked = encode_chat(text);
+    check(masked.tokens.size() == text.size() &&
+              masked.loss_mask.size() == masked.tokens.size(),
+          "byte chat encoding keeps one mask value per token");
+    const auto all = [&](std::size_t begin, std::size_t end, std::uint8_t value) {
+        return std::all_of(masked.loss_mask.begin() + static_cast<std::ptrdiff_t>(begin),
+                           masked.loss_mask.begin() + static_cast<std::ptrdiff_t>(end),
+                           [value](std::uint8_t actual) { return actual == value; });
+    };
+    const auto line_end = [&](std::size_t start) { return text.find('\n', start); };
+    const auto user1 = text.find("User: Hi?");
+    check(all(user1, line_end(user1) + 1, 0),
+          "a user question and its newline are prompt tokens");
+    const auto answer1 = text.find("Assistant: Hello.");
+    check(all(answer1, line_end(answer1) + 1, 1),
+          "an assistant answer and its newline are supervised");
+    const auto user2 = text.find("User: Bye?");
+    check(all(user2, line_end(user2) + 1, 0), "the second user question is a prompt");
+    const auto answer2 = text.find("Assistant: Bye.");
+    check(all(answer2, line_end(answer2) + 1, 1),
+          "the second assistant answer is supervised");
+    check(masked.loss_mask[line_end(answer1) + 1] == 1,
+          "the blank separator newline after an answer is supervised");
+    check(!masked.loss_mask.empty() &&
+              std::all_of(masked.loss_mask.begin(), masked.loss_mask.end(),
+                          [](std::uint8_t value) { return value <= 1; }),
+          "the chat mask contains only 0 and 1");
+}
+
+void test_chat_corpus_mask_batching() {
+    using namespace chimera;
+    using namespace chimera::data;
+    const std::string text =
+        "User: Hi?\nAssistant: Hello.\n\nUser: Bye?\nAssistant: Bye.\n";
+    auto masked = encode_chat(text);
+    TextCorpus corpus(std::move(masked.tokens), 0, ByteTokenizer::vocabulary_size,
+                      std::move(masked.loss_mask));
+    check(corpus.loss_mask().size() == corpus.size(),
+          "a chat corpus retains a loss mask for every token");
+    BatchCursor cursor;
+    bool aligned = true;
+    bool users_masked = true;
+    bool answers_supervised = true;
+    std::size_t inspected = 0;
+    for (int step = 0; step < 16; ++step) {
+        const auto batch = next_batch(corpus, cursor, 2, 8);
+        for (std::size_t b = 0; b < batch.targets.size(); ++b) {
+            aligned = aligned && batch.loss_mask.size() == batch.targets.size() &&
+                      batch.loss_mask[b].size() == batch.targets[b].size();
+            for (std::size_t pos = 0; pos < batch.targets[b].size(); ++pos) {
+                const auto target = static_cast<std::uint32_t>(batch.targets[b][pos]);
+                if (target == static_cast<std::uint32_t>('U')) {
+                    users_masked = users_masked && batch.loss_mask[b][pos] == 0.0F;
+                }
+                if (target == static_cast<std::uint32_t>('A')) {
+                    answers_supervised = answers_supervised && batch.loss_mask[b][pos] == 1.0F;
+                }
+                ++inspected;
+            }
+        }
+    }
+    check(aligned, "the batched loss mask is aligned with the targets row by row");
+    check(inspected > 0 && users_masked,
+          "every User-prefix target in a batched window carries mask 0");
+    check(answers_supervised,
+          "every Assistant-prefix target in a batched window carries mask 1");
+}
+
 void test_bytegram_tokenizer() {
     using namespace chimera::data;
     std::string raw = "ABC <unk> @-@ \xe2\x80\x93\nABC abc\n";
@@ -1117,6 +1373,8 @@ void test_bytegram_tokenizer() {
     check(restored->name() == "ByteGram" && restored->encode(raw) == ids &&
           restored->decode(ids) == raw && !restored->tokens_avoid('\n'),
           "ByteGram preserves case, markers, newlines and arbitrary bytes across reload");
+    throws([&] { (void)encode_chat("User: x\nAssistant: y\n", *restored); },
+           "chat masking rejects a tokenizer whose pieces can span a newline");
     check(ids.size() == (raw.size() + 5) / 6 && tokenizer.encode("").empty(),
           "ByteGram uses longest matches, including at the end of input");
     check(tokenizer.to_blob() == ByteGramTokenizer::train(raw, 4096).to_blob(),
@@ -1231,6 +1489,23 @@ void test_bpe_tokenizer() {
     }
     check(pieces == word_trained.encode(text),
           "newline cuts do not change the encoding, so corpus encoding can run in parallel");
+    const std::string chat =
+        "User: the quick brown fox\nAssistant: jumps over the lazy dog\n";
+    const auto chat_tokens = data::encode_chat(chat, word_trained);
+    check(chat_tokens.tokens == word_trained.encode(chat) &&
+              chat_tokens.loss_mask.size() == chat_tokens.tokens.size(),
+          "chat encoding matches whole-text tokenization for newline-safe pieces");
+    const auto assistant_start = chat.find("Assistant:");
+    const auto assistant_token = word_trained.encode(chat.substr(0, assistant_start)).size();
+    check(std::all_of(chat_tokens.loss_mask.begin(),
+                      chat_tokens.loss_mask.begin() +
+                          static_cast<std::ptrdiff_t>(assistant_token),
+                      [](std::uint8_t value) { return value == 0; }) &&
+              std::all_of(chat_tokens.loss_mask.begin() +
+                              static_cast<std::ptrdiff_t>(assistant_token),
+                          chat_tokens.loss_mask.end(),
+                          [](std::uint8_t value) { return value == 1; }),
+          "learned-tokenizer chat mask covers the user turn with 0 and the answer with 1");
     const auto restored = data::BpeTokenizer::from_blob(tokenizer.to_blob());
     check(restored.vocabulary_size() == tokenizer.vocabulary_size() &&
               restored.encode(text) == ids,
@@ -1575,6 +1850,8 @@ int main() {
     test_attention_selection_and_kv_cache();
     test_cached_decode_matches_full_forward();
     test_byte_tokenizer_and_text_corpus();
+    test_chat_loss_mask_rendering();
+    test_chat_corpus_mask_batching();
     test_bytegram_tokenizer();
     test_bpe_tokenizer();
     test_token_dataset();
@@ -1586,6 +1863,7 @@ int main() {
     test_autograd_and_adamw_training();
     test_trainable_forward_matches_inference();
     test_trainable_gradient_check();
+    test_prompt_loss_mask();
     test_learning_rate_schedule_endpoints();
     test_nonfinite_training_batch_discards_accumulation_group();
     test_training_overfits_tiny_batch();

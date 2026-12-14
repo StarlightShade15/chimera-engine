@@ -31,8 +31,11 @@ public:
 // built with.
 class TextCorpus {
 public:
+    // `loss_mask`, when non-empty, is one 0/1 value per token: 0 means the token is a
+    // prompt and contributes no loss during fine-tuning, 1 means it is supervised.
     explicit TextCorpus(std::vector<std::uint32_t> tokens, std::size_t stride = 0,
-                        std::size_t vocabulary = ByteTokenizer::vocabulary_size);
+                        std::size_t vocabulary = ByteTokenizer::vocabulary_size,
+                        std::vector<std::uint8_t> loss_mask = {});
     // Byte-tokenized loading (no trained vocabulary required).
     [[nodiscard]] static TextCorpus from_file(const std::string& path, std::size_t stride = 0);
     // Loading with a learned tokenizer.
@@ -42,6 +45,16 @@ public:
     [[nodiscard]] static TextCorpus from_text(std::string_view text,
                                               const LearnedTokenizer& tokenizer,
                                               std::size_t stride = 0);
+    // Chat-corpus loading. The mask is rendered from the "User: ...\nAssistant: ...\n"
+    // template: user turns are 0, assistant turns and plain text lines are 1.
+    [[nodiscard]] static TextCorpus from_chat_file(const std::string& path,
+                                                   const LearnedTokenizer& tokenizer,
+                                                   std::size_t stride = 0);
+    [[nodiscard]] static TextCorpus from_chat_text(std::string_view text,
+                                                   const LearnedTokenizer& tokenizer,
+                                                   std::size_t stride = 0);
+    [[nodiscard]] static TextCorpus from_chat_file(const std::string& path,
+                                                   std::size_t stride = 0);
 
     // Same tokenization as from_file(path, tokenizer, stride), but the ids are cached
     // next to the corpus. A restart with the same tokenizer and the same file size
@@ -55,6 +68,10 @@ public:
     [[nodiscard]] std::size_t size() const noexcept { return tokens_.size(); }
     [[nodiscard]] std::size_t stride() const noexcept { return stride_; }
     [[nodiscard]] std::size_t vocabulary() const noexcept { return vocabulary_; }
+    // Empty when the corpus carries no prompt mask (the default for pretraining data).
+    [[nodiscard]] std::span<const std::uint8_t> loss_mask() const noexcept {
+        return loss_mask_;
+    }
     [[nodiscard]] std::size_t examples(std::size_t length) const noexcept;
     // Returns up to length+1 ids (inputs plus the next-token target); the window is
     // truncated at end of file and the caller treats the shorter row as a short example.
@@ -64,6 +81,7 @@ private:
     std::vector<std::uint32_t> tokens_;
     std::size_t stride_ = 0;
     std::size_t vocabulary_ = ByteTokenizer::vocabulary_size;
+    std::vector<std::uint8_t> loss_mask_;
 };
 
 // Cursor-compatible batch loader: `cursor.example` is the data-loader position, so a

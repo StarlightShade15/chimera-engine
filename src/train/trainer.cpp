@@ -59,7 +59,8 @@ Trainer::Trainer(TrainableChimera& model, TrainingConfig config)
                                static_cast<double>(config_.learning_rate),
                                config_.minimum_learning_rate,
                                config_.warmup_steps,
-                               config_.total_steps}) {
+                               config_.total_steps,
+                               config_.schedule_origin}) {
     const auto& parameters = model_->parameters();
     accumulated_gradients_.reserve(parameters.size());
     pairs_.reserve(parameters.size());
@@ -81,7 +82,8 @@ StepReport Trainer::accumulate(const Batch& batch) {
     autograd::Tape tape;
     TrainableChimera::Forward forward;
     try {
-        forward = model_->forward(tape, batch.inputs, batch.targets, config_.checkpoint_layers);
+        forward = model_->forward(tape, batch.inputs, batch.targets,
+                                  config_.checkpoint_layers, batch.loss_mask);
     } catch (const std::domain_error&) {
         // Cross-entropy raises domain_error for non-finite logits. Treat that as a
         // skipped data microbatch, advance the data position, and discard any partial
