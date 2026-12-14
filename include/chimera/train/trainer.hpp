@@ -44,6 +44,11 @@ struct TrainingConfig {
 struct Batch {
     std::vector<std::vector<std::uint32_t>> inputs;
     std::vector<std::vector<std::int64_t>> targets;
+    // Optional per-target loss weights aligned with `targets`: 0 on a prompt token,
+    // 1 on a supervised token. The data loader fills this from the chat template;
+    // an empty vector keeps the original "every target counts" behaviour. Masking is
+    // done here, at the data/batch layer, so the loss never inspects token text.
+    std::vector<std::vector<float>> loss_mask;
 };
 
 struct StepReport {

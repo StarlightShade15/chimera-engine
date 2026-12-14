@@ -136,7 +136,10 @@ public:
                            const std::vector<std::vector<float>>& second);
 
     // One optimisation step. `ids` and `targets` are row-major batch * sequence;
-    // targets equal to `ignore_index` contribute no loss and no gradient.
+    // targets equal to `ignore_index` contribute no loss and no gradient. The device
+    // loss carries no separate weight vector, so a per-token prompt mask is expressed
+    // by writing `ignore_index` into the masked target positions; the loss is then
+    // averaged over the remaining targets, matching the CPU masked mean.
     //
     // `lengths`, when non-empty, gives the number of real tokens per row. Positions at
     // or beyond a row's length are never read by attention, the convolution or the

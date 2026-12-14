@@ -52,6 +52,7 @@ struct Options {
     chimera::train::CudaTrainConfig gpu;
     chimera::train::ScheduleConfig schedule;
     std::vector<chimera::data::TokenDataset::Source> shards;
+    bool chat_mask = false;
     float learning_rate = 3.0e-4F;
     float weight_decay = 0.0F;
     float clip = 1.0F;
@@ -137,6 +138,7 @@ void usage() {
         << "\n"
         << "  --model path          model configuration JSON (default configs/chimera-6m.json)\n"
         << "  --data path           text corpus, or use --shard\n"
+        << "  --loss-mask chat      mask \"User: ...\" turns from the loss; requires --data\n"
         << "  --tokenizer path      BPE or ByteGram blob; omit to train on raw bytes\n"
         << "  --shard path          memory-mapped CTOK input (repeatable)\n"
         << "  --shard-weight F      sampling multiplier for the preceding shard\n"
@@ -205,6 +207,10 @@ Options parse(int argc, char** argv) {
             options.data_path = next(i);
         } else if (flag == "--tokenizer") {
             options.tokenizer_path = next(i);
+        } else if (flag == "--loss-mask") {
+            const auto mode = next(i);
+            if (mode != "chat") throw std::invalid_argument("--loss-mask accepts only 'chat'");
+            options.chat_mask = true;
         } else if (flag == "--checkpoint") {
             options.checkpoint_path = next(i);
         } else if (flag == "--batch") {
@@ -307,6 +313,8 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("saving requires --checkpoint");
     if (options.data_path.empty() == options.shards.empty())
         throw std::invalid_argument("choose --data or one or more --shard paths");
+    if (options.chat_mask && options.data_path.empty())
+        throw std::invalid_argument("--loss-mask chat requires --data; shards carry no chat turns");
     if (options.batch == 0 || options.sequence == 0) {
         throw std::invalid_argument("--batch and --sequence must be positive");
     }
@@ -325,25 +333,50 @@ Options parse(int argc, char** argv) {
     return options;
 }
 
+// The device loss only knows ignore labels, so fold a prompt mask into the targets.
+// The data layer emits a binary mask; other weights are rejected rather than silently
+// treated as supervised, which would diverge from the CPU weighted mean.
+Batch apply_loss_mask(Batch batch) {
+    if (batch.loss_mask.empty()) return batch;
+    if (batch.loss_mask.size() != batch.targets.size()) {
+        throw std::invalid_argument("loss mask must have one row per target row");
+    }
+    for (std::size_t b = 0; b < batch.targets.size(); ++b) {
+        if (batch.loss_mask[b].size() != batch.targets[b].size()) {
+            throw std::invalid_argument("loss-mask row length does not match its target row");
+        }
+        for (std::size_t pos = 0; pos < batch.targets[b].size(); ++pos) {
+            const auto weight = batch.loss_mask[b][pos];
+            if (weight != 0.0F && weight != 1.0F) {
+                throw std::invalid_argument("the GPU loss mask must be binary (0 or 1)");
+            }
+            if (weight == 0.0F) batch.targets[b][pos] = -1;
+        }
+    }
+    batch.loss_mask.clear();
+    return batch;
+}
+
 // Lays a padded batch out the way the device path expects: row-major
 // batch * sequence, padding rows carrying id 0 and target -1. The per-row length is
 // carried separately so the device path never reads padding.
 void flatten(const Batch& batch, std::size_t sequence, std::vector<std::uint32_t>& ids,
              std::vector<std::int64_t>& targets, std::vector<int>& lengths) {
-    ids.assign(batch.inputs.size() * sequence, 0);
-    targets.assign(batch.inputs.size() * sequence, -1);
-    lengths.assign(batch.inputs.size(), 0);
-    for (std::size_t b = 0; b < batch.inputs.size(); ++b) {
-        if (batch.inputs[b].size() > sequence) {
+    const auto masked = apply_loss_mask(batch);
+    ids.assign(masked.inputs.size() * sequence, 0);
+    targets.assign(masked.inputs.size() * sequence, -1);
+    lengths.assign(masked.inputs.size(), 0);
+    for (std::size_t b = 0; b < masked.inputs.size(); ++b) {
+        if (masked.inputs[b].size() > sequence) {
             throw std::invalid_argument("a data row is longer than --sequence");
         }
-        if (batch.inputs[b].size() != batch.targets[b].size()) {
+        if (masked.inputs[b].size() != masked.targets[b].size()) {
             throw std::invalid_argument("a data row has mismatched inputs and targets");
         }
-        lengths[b] = static_cast<int>(batch.inputs[b].size());
-        for (std::size_t pos = 0; pos < batch.inputs[b].size(); ++pos) {
-            ids[b * sequence + pos] = batch.inputs[b][pos];
-            targets[b * sequence + pos] = batch.targets[b][pos];
+        lengths[b] = static_cast<int>(masked.inputs[b].size());
+        for (std::size_t pos = 0; pos < masked.inputs[b].size(); ++pos) {
+            ids[b * sequence + pos] = masked.inputs[b][pos];
+            targets[b * sequence + pos] = masked.targets[b][pos];
         }
     }
 }
@@ -367,7 +400,8 @@ int run_check(const Options& options, chimera::model::ChimeraConfig config,
     gpu.load_parameters(records);
 
     chimera::autograd::Tape tape;
-    const auto forward = host.forward(tape, batch.inputs, batch.targets, true);
+    const auto host_batch = apply_loss_mask(batch);
+    const auto forward = host.forward(tape, host_batch.inputs, host_batch.targets, true);
     const double cpu_loss = forward.loss.data().data()[0];
     tape.backward_and_release(forward.loss);
 
@@ -529,6 +563,20 @@ int main(int argc, char** argv) {
                 options.shards, options.sequence, options.batch, 0.0, true, options.seed});
             if (dataset->vocabulary() > config.vocab_size)
                 throw std::invalid_argument("shard vocabulary exceeds model vocabulary");
+        } else if (options.chat_mask) {
+            // The .tokens cache carries ids only, not roles, so a masked corpus is
+            // encoded directly. Chat corpora are small; pretraining shards stay cached.
+            if (tokenizer) {
+                corpus.emplace(chimera::data::TextCorpus::from_chat_file(
+                    options.data_path, *tokenizer));
+            } else {
+                corpus.emplace(chimera::data::TextCorpus::from_chat_file(options.data_path));
+            }
+            std::size_t supervised = 0;
+            for (const auto value : corpus->loss_mask()) supervised += value != 0 ? 1 : 0;
+            std::cout << "  loss mask           : " << supervised << " of "
+                      << corpus->loss_mask().size()
+                      << " tokens supervised (User turns ignored, token cache bypassed)\n";
         } else if (tokenizer) {
             corpus.emplace(chimera::data::TextCorpus::from_file_cached(
                 options.data_path, *tokenizer, 0, options.data_path + ".tokens"));

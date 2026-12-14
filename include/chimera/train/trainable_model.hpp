@@ -47,12 +47,16 @@ public:
                                   512ULL * 1024ULL * 1024ULL);
 
     // `inputs[b].size()` must equal `targets[b].size()`; target value -1 means
-    // "ignored" (padding or masked label).
+    // "ignored" (padding or masked label). `loss_mask`, when non-empty, is one
+    // non-negative weight per target row: 0 removes the token from the loss and from
+    // every gradient, 1 keeps it, and the loss is normalised by the sum of weights.
+    // An all-zero mask yields a zero loss and a zero gradient.
     [[nodiscard]] Forward forward(
         autograd::Tape& tape,
         const std::vector<std::vector<std::uint32_t>>& inputs,
         const std::vector<std::vector<std::int64_t>>& targets,
-        bool checkpoint_layers = false) const;
+        bool checkpoint_layers = false,
+        const std::vector<std::vector<float>>& loss_mask = {}) const;
 
     [[nodiscard]] Layout layout_for(
         const std::vector<std::vector<std::uint32_t>>& inputs) const;

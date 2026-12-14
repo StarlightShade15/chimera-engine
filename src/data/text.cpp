@@ -1,5 +1,7 @@
 #include "chimera/data/text.hpp"
 
+#include "chimera/data/chat.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <exception>
@@ -81,7 +83,55 @@ std::uint64_t fnv1a(std::string_view data) {
 
 constexpr std::uint64_t kTokenCacheMagic = 0x314b4f545f4d4843ULL;  // "CHM_TOK1"
 
+// Splits the text at newlines, tokenizes each line and gives every token the role of
+// its own line. `line_tokens` must encode a chunk independently; callers guarantee that
+// no learned piece spans a newline, so the concatenation equals a whole-file encode.
+template <class EncodeLine>
+MaskedTokens encode_chat_lines(std::string_view text, EncodeLine&& line_tokens) {
+    MaskedTokens out;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const auto newline = text.find('\n', start);
+        const auto stop = newline == std::string_view::npos ? text.size() : newline;
+        const bool prompt = text.substr(start, stop - start).starts_with(kChatUserPrefix);
+        auto part = line_tokens(text.substr(start, stop - start));
+        out.tokens.insert(out.tokens.end(), part.begin(), part.end());
+        out.loss_mask.insert(out.loss_mask.end(), part.size(), prompt ? std::uint8_t{0}
+                                                                     : std::uint8_t{1});
+        if (stop < text.size()) {
+            // The newline belongs to the line it terminates: a user turn's newline is
+            // prompt (0), an assistant turn's newline is supervised (1).
+            auto newline_ids = line_tokens("\n");
+            out.tokens.insert(out.tokens.end(), newline_ids.begin(), newline_ids.end());
+            out.loss_mask.insert(out.loss_mask.end(), newline_ids.size(),
+                                 prompt ? std::uint8_t{0} : std::uint8_t{1});
+        }
+        start = stop + 1;
+    }
+    return out;
+}
+
 } // namespace
+
+MaskedTokens encode_chat(std::string_view text) {
+    return encode_chat_lines(text, [](std::string_view line) {
+        std::vector<std::uint32_t> ids;
+        ids.reserve(line.size());
+        for (const char byte : line) {
+            ids.push_back(static_cast<std::uint32_t>(static_cast<unsigned char>(byte)));
+        }
+        return ids;
+    });
+}
+
+MaskedTokens encode_chat(std::string_view text, const LearnedTokenizer& tokenizer) {
+    if (!tokenizer.tokens_avoid('\n')) {
+        throw std::invalid_argument(
+            "chat masking needs a tokenizer whose pieces never contain a newline, "
+            "otherwise per-line encoding would not match the corpus tokenization");
+    }
+    return encode_chat_lines(text, [&](std::string_view line) { return tokenizer.encode(line); });
+}
 
 std::vector<std::uint32_t> ByteTokenizer::encode(std::string_view text) const {
     std::vector<std::uint32_t> tokens;
@@ -109,13 +159,24 @@ std::string ByteTokenizer::decode(const std::vector<std::uint32_t>& tokens) cons
 }
 
 TextCorpus::TextCorpus(std::vector<std::uint32_t> tokens, std::size_t stride,
-                       std::size_t vocabulary)
-    : tokens_(std::move(tokens)), stride_(stride), vocabulary_(vocabulary) {
+                       std::size_t vocabulary, std::vector<std::uint8_t> loss_mask)
+    : tokens_(std::move(tokens)), stride_(stride), vocabulary_(vocabulary),
+      loss_mask_(std::move(loss_mask)) {
     if (tokens_.empty()) throw std::invalid_argument("text corpus must not be empty");
     if (vocabulary_ == 0) throw std::invalid_argument("text corpus vocabulary must be positive");
     for (const auto token : tokens_) {
         if (token >= vocabulary_) {
             throw std::out_of_range("text corpus token exceeds the tokenizer vocabulary");
+        }
+    }
+    if (!loss_mask_.empty()) {
+        if (loss_mask_.size() != tokens_.size()) {
+            throw std::invalid_argument("text corpus loss mask is not aligned with its tokens");
+        }
+        for (const auto value : loss_mask_) {
+            if (value > 1) {
+                throw std::invalid_argument("text corpus loss mask values must be 0 or 1");
+            }
         }
     }
 }
@@ -137,6 +198,29 @@ TextCorpus TextCorpus::from_text(std::string_view text, const LearnedTokenizer& 
                                 std::size_t stride) {
     if (text.empty()) throw std::invalid_argument("text corpus must not be empty");
     return TextCorpus(encode_corpus(text, tokenizer), stride, tokenizer.vocabulary_size());
+}
+
+TextCorpus TextCorpus::from_chat_text(std::string_view text, const LearnedTokenizer& tokenizer,
+                                     std::size_t stride) {
+    if (text.empty()) throw std::invalid_argument("chat corpus must not be empty");
+    auto masked = encode_chat(text, tokenizer);
+    return TextCorpus(std::move(masked.tokens), stride, tokenizer.vocabulary_size(),
+                      std::move(masked.loss_mask));
+}
+
+TextCorpus TextCorpus::from_chat_file(const std::string& path,
+                                     const LearnedTokenizer& tokenizer, std::size_t stride) {
+    const auto text = read_file(path);
+    if (text.empty()) throw std::runtime_error("chat corpus is empty: " + path);
+    return from_chat_text(text, tokenizer, stride);
+}
+
+TextCorpus TextCorpus::from_chat_file(const std::string& path, std::size_t stride) {
+    const auto text = read_file(path);
+    if (text.empty()) throw std::runtime_error("chat corpus is empty: " + path);
+    auto masked = encode_chat(text);
+    return TextCorpus(std::move(masked.tokens), stride, ByteTokenizer::vocabulary_size,
+                      std::move(masked.loss_mask));
 }
 
 TextCorpus TextCorpus::from_file_cached(const std::string& path,
@@ -224,9 +308,12 @@ train::Batch next_batch(const TextCorpus& corpus, BatchCursor& cursor,
     if (available == 0) {
         throw std::invalid_argument("text corpus is too short for the requested window");
     }
+    const auto mask = corpus.loss_mask();
+    const auto step = corpus.stride() == 0 ? length : corpus.stride();
     train::Batch batch;
     batch.inputs.reserve(batch_size);
     batch.targets.reserve(batch_size);
+    if (!mask.empty()) batch.loss_mask.reserve(batch_size);
     for (std::size_t row = 0; row < batch_size; ++row) {
         const auto example = cursor.example % available;
         const auto ids = corpus.window(example, length);
@@ -235,6 +322,18 @@ train::Batch next_batch(const TextCorpus& corpus, BatchCursor& cursor,
         std::vector<std::int64_t> targets;
         targets.reserve(inputs.size());
         for (std::size_t i = 1; i < ids.size(); ++i) targets.push_back(static_cast<std::int64_t>(ids[i]));
+        if (!mask.empty()) {
+            // The mask travels with the targets: target i is the token at window
+            // position i + 1, so a masked question token contributes nothing to the
+            // loss or to any gradient.
+            const auto start = example * step;  // window() already rejected overflow
+            std::vector<float> row_mask;
+            row_mask.reserve(ids.size() - 1);
+            for (std::size_t i = 1; i < ids.size(); ++i) {
+                row_mask.push_back(static_cast<float>(mask[start + i]));
+            }
+            batch.loss_mask.push_back(std::move(row_mask));
+        }
         batch.inputs.push_back(std::move(inputs));
         batch.targets.push_back(std::move(targets));
     }

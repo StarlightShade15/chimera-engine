@@ -26,6 +26,7 @@ struct Options {
     std::string checkpoint_path;
     std::string data_path;
     std::vector<chimera::data::TokenDataset::Source> shards;
+    bool chat_mask = false;
     bool checkpoint_layers = false;
     std::string tokenizer_path;
     bool resume = false;
@@ -56,7 +57,8 @@ struct Options {
         "\n                     [--lr-min F] [--warmup N] [--schedule-origin N]"
         "\n                     [--weight-decay F] [--clip F]"
         "\n                     [--alphabet N] [--seed N] [--log-interval N]"
-        "\n                     [--data path | --shard path [--shard-weight F] ...] [--checkpoint-layers] [--tokenizer path] [--checkpoint path]"
+        "\n                     [--data path | --shard path [--shard-weight F] ...] [--checkpoint-layers]"
+        "\n                     [--tokenizer path] [--loss-mask chat] [--checkpoint path]"
         "\n                     [--checkpoint-every N] [--parameter-budget-mb N]"
         "\n                     [--dry-run] [--save] [--resume]");
 }
@@ -131,6 +133,11 @@ Options parse(int argc, char** argv) {
         }
         else if (flag == "--checkpoint-layers") options.checkpoint_layers = true;
         else if (flag == "--data") options.data_path = next();
+        else if (flag == "--loss-mask") {
+            const auto mode = next();
+            if (mode != "chat") usage_error("--loss-mask accepts only 'chat'");
+            options.chat_mask = true;
+        }
         else if (flag == "--tokenizer") options.tokenizer_path = next();
         else if (flag == "--resume") options.resume = true;
         else if (flag == "--save") options.save_checkpoint = true;
@@ -140,6 +147,9 @@ Options parse(int argc, char** argv) {
         usage_error("--checkpoint-every requires --checkpoint");
     }
     if (!options.shards.empty() && !options.data_path.empty()) usage_error("choose --data or --shard");
+    if (options.chat_mask && options.data_path.empty()) {
+        usage_error("--loss-mask chat requires --data; shards and synthetic data carry no chat turns");
+    }
     if (options.schedule_origin > options.steps) {
         usage_error("--schedule-origin must not exceed --steps");
     }
@@ -312,13 +322,28 @@ int main(int argc, char** argv) {
         }
         std::optional<chimera::data::TextCorpus> text_corpus;
         if (!options.data_path.empty()) {
-            if (tokenizer) {
+            if (options.chat_mask) {
+                if (tokenizer) {
+                    text_corpus.emplace(chimera::data::TextCorpus::from_chat_file(
+                        options.data_path, *tokenizer));
+                } else {
+                    text_corpus.emplace(chimera::data::TextCorpus::from_chat_file(
+                        options.data_path));
+                }
+            } else if (tokenizer) {
                 text_corpus.emplace(
                     chimera::data::TextCorpus::from_file(options.data_path, *tokenizer));
             } else {
                 text_corpus.emplace(chimera::data::TextCorpus::from_file(options.data_path));
             }
             std::cout << "  text corpus tokens  : " << text_corpus->size() << '\n';
+            if (!text_corpus->loss_mask().empty()) {
+                std::size_t supervised = 0;
+                for (const auto value : text_corpus->loss_mask()) supervised += value != 0 ? 1 : 0;
+                std::cout << "  loss mask           : " << supervised << " of "
+                          << text_corpus->loss_mask().size()
+                          << " tokens supervised (User turns ignored)\n";
+            }
         } else {
             std::cout << "  data                : synthetic modular-arithmetic stream"
                          " (smoke test, not real text)\n";

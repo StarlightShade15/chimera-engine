@@ -3,6 +3,7 @@
 #include "train_ops.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -140,10 +141,27 @@ Layout TrainableChimera::layout_for(
 
 TrainableChimera::Forward TrainableChimera::forward(
     Tape& tape, const std::vector<std::vector<std::uint32_t>>& inputs,
-    const std::vector<std::vector<std::int64_t>>& targets, bool checkpoint_layers) const {
+    const std::vector<std::vector<std::int64_t>>& targets, bool checkpoint_layers,
+    const std::vector<std::vector<float>>& loss_mask) const {
     const auto& config = this->config();
     Layout layout;
     validate_batch(config, inputs, targets, layout);
+    if (!loss_mask.empty()) {
+        if (loss_mask.size() != inputs.size()) {
+            throw std::invalid_argument("loss mask must have one row per input row");
+        }
+        for (std::size_t b = 0; b < inputs.size(); ++b) {
+            if (loss_mask[b].size() != inputs[b].size()) {
+                throw std::invalid_argument("each loss-mask row must match its target row length");
+            }
+            for (const auto weight : loss_mask[b]) {
+                if (!std::isfinite(weight) || weight < 0.0F) {
+                    throw std::invalid_argument(
+                        "loss-mask values must be finite and non-negative");
+                }
+            }
+        }
+    }
     const auto rows = layout.rows();
     const auto hidden_size = config.hidden_size;
 
@@ -206,12 +224,16 @@ TrainableChimera::Forward TrainableChimera::forward(
     auto final_hidden = tape.rms_norm(hidden, get("final_norm"), config.rms_epsilon);
     auto logits = ops::matmul_transpose_b(tape, final_hidden, get("token_embedding"));
     std::vector<std::int64_t> flat_targets(rows, -1);
+    std::vector<float> flat_weights;
+    if (!loss_mask.empty()) flat_weights.assign(rows, 0.0F);
     for (std::size_t b = 0; b < layout.batch; ++b) {
         for (std::size_t pos = 0; pos < layout.lengths[b]; ++pos) {
-            flat_targets[b * layout.sequence + pos] = targets[b][pos];
+            const auto row = b * layout.sequence + pos;
+            flat_targets[row] = targets[b][pos];
+            if (!flat_weights.empty()) flat_weights[row] = loss_mask[b][pos];
         }
     }
-    auto loss = tape.cross_entropy(logits, flat_targets, -1);
+    auto loss = tape.cross_entropy(logits, flat_targets, -1, flat_weights);
     (void)hidden_size;
     return Forward{loss, logits, std::move(values)};
 }

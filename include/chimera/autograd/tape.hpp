@@ -41,9 +41,15 @@ public:
     [[nodiscard]] Value rms_norm(Value input, Value weight, float epsilon = 1.0e-5F);
     [[nodiscard]] Value softmax(Value input);
     [[nodiscard]] Value sum(Value input);
+    // Mean cross entropy over the rows whose target is not ignored. `weights`, when
+    // non-empty, is one non-negative value per row and turns the mean into a weighted
+    // mean (denominator = sum of weights). A zero weight removes the row from the loss
+    // and from every gradient; all-zero weights produce a zero loss with zero gradient
+    // instead of a division by zero. Passing no weights preserves the plain mean.
     [[nodiscard]] Value cross_entropy(Value logits,
                                      std::span<const std::int64_t> targets,
-                                     std::int64_t ignore_index = -1);
+                                     std::int64_t ignore_index = -1,
+                                     std::span<const float> weights = {});
 
     // General extension point for composite differentiable operations.
     // The backward function receives the upstream gradient and one zero-initialised
