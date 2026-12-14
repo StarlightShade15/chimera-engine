@@ -754,15 +754,14 @@ __global__ void deltanet_forward_kernel(float* out, float* history,
             prediction += normalized_k[di] * state[di * head_dim + dv];
         }
         const float correction = beta_gate * (values[base + dv] - prediction);
+        float result = 0.0F;
+        // Update and output projection in one pass over the column: the third traversal
+        // the obvious version does costs another 32 shared loads per position.
 #pragma unroll 8
         for (int di = 0; di < head_dim; ++di) {
             float& recurrent = state[di * head_dim + dv];
             recurrent = decay_gate * recurrent + normalized_k[di] * correction;
-        }
-        float result = 0.0F;
-#pragma unroll 8
-        for (int di = 0; di < head_dim; ++di) {
-            result += normalized_q[di] * state[di * head_dim + dv];
+            result += normalized_q[di] * recurrent;
         }
         out[base + dv] = dsilu(gates[base + dv]) * result;
         if (store_history) {
@@ -878,15 +877,13 @@ __global__ void deltanet_backward_kernel(
                               (gate_probability +
                                gate_value * gate_probability * (1.0F - gate_probability));
 
-#pragma unroll 8
-        for (int di = 0; di < head_dim; ++di) {
-            adjoint[di * pitch + dv] += normalized_q[di] * dy[dv];
-        }
-
         float total = 0.0F;
+        // Adjoint update and the dk projection share one traversal of the column.
 #pragma unroll 8
         for (int di = 0; di < head_dim; ++di) {
-            total += adjoint[di * pitch + dv] * normalized_k[di];
+            float& adjoint_value = adjoint[di * pitch + dv];
+            adjoint_value += normalized_q[di] * dy[dv];
+            total += adjoint_value * normalized_k[di];
         }
         dr[dv] = beta_gate * total;
         __syncthreads();
@@ -1553,9 +1550,15 @@ float* CudaTrainer::Impl::alloc(std::size_t count) {
     std::size_t bytes = count * sizeof(float);
     bytes = (bytes + 255) & ~static_cast<std::size_t>(255);
     if (arena_used + bytes > arena_bytes) {
-        throw std::runtime_error("CUDA training arena exhausted: needed " +
-                                 std::to_string(arena_used + bytes) + " bytes, have " +
-                                 std::to_string(arena_bytes));
+        // Report the size that would actually fit, rounded up to whole MiB: the next
+        // question is always "how much do I pass to --arena-mb".
+        const std::size_t needed = arena_used + bytes;
+        const std::size_t suggested = ((needed + (1u << 20) - 1) >> 20) << 20;
+        throw std::runtime_error(
+            "CUDA training arena exhausted: this shape needs " +
+            std::to_string(needed >> 20) + " MiB, the arena is " +
+            std::to_string(arena_bytes >> 20) + " MiB; rerun with --arena-mb " +
+            std::to_string(suggested >> 20));
     }
     auto* pointer = reinterpret_cast<float*>(arena + arena_used);
     arena_used += bytes;
