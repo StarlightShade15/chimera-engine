@@ -809,18 +809,20 @@ __global__ void attention_key_value_grad_kernel(
 // The head-wide normalisation is recomputed by every lane rather than reduced: all lanes
 // read the same address, so each term is one broadcast transaction for the whole warp and
 // a reduction tree would cost a barrier per element to save nothing.
+template <int kHeadDim>
 __global__ void deltanet_forward_kernel(float* out, float* history,
                                         const float* queries, const float* keys,
                                         const float* values, const float* gates,
                                         const float* beta_raw, const float* decay_raw,
-                                        int batch, int sequence, int heads, int head_dim,
+                                        int batch, int sequence, int heads,
                                         const int* lengths, bool store_history) {
+    constexpr int head_dim = kHeadDim;
     const int b = blockIdx.x / heads;
     const int head = blockIdx.x - b * heads;
     const int length = lengths[b];
     if (length == 0) return;
     const int dv = threadIdx.x;
-    const int state_size = head_dim * head_dim;
+    constexpr int state_size = head_dim * head_dim;
 
     extern __shared__ float shared[];
     float* state = shared;
@@ -859,9 +861,7 @@ __global__ void deltanet_forward_kernel(float* out, float* history,
         const float decay_gate = dsigmoid(decay_raw[gate_row]);
 
         float prediction = 0.0F;
-        // Eight independent loads in flight: this loop is a dependent chain of shared
-        // reads, and with one warp per block there is no other warp to hide the latency.
-#pragma unroll 8
+#pragma unroll
         for (int di = 0; di < head_dim; ++di) {
             prediction += normalized_k[di] * state[di * head_dim + dv];
         }
@@ -869,7 +869,7 @@ __global__ void deltanet_forward_kernel(float* out, float* history,
         float result = 0.0F;
         // Update and output projection in one pass over the column: the third traversal
         // the obvious version does costs another 32 shared loads per position.
-#pragma unroll 8
+#pragma unroll
         for (int di = 0; di < head_dim; ++di) {
             float& recurrent = state[di * head_dim + dv];
             recurrent = decay_gate * recurrent + normalized_k[di] * correction;
@@ -901,18 +901,28 @@ __device__ float warp_sum(float value, int width) {
     return __shfl_sync(mask, value, 0, width);
 }
 
+// `kStage` selects whether S_pos is copied into shared memory. Staging needs
+// 3 * head_dim * (head_dim + 1) floats of dynamic shared memory, which is 3.8 KiB at
+// head_dim 16 and 13.8 KiB at 32 but 52 KiB at 64 -- over Pascal's 48 KiB per-block
+// limit, so the 600M geometry reads it from global memory instead.
+template <bool kStage, int kHeadDim>
 __global__ void deltanet_backward_kernel(
     float* d_queries, float* d_keys, float* d_values, float* d_gates, float* d_beta,
     float* d_decay, const float* d_out, const float* history, const float* queries,
     const float* keys, const float* values, const float* gates, const float* beta_raw,
-    const float* decay_raw, int batch, int sequence, int heads, int head_dim,
-    const int* lengths) {
+    const float* decay_raw, int batch, int sequence, int heads, const int* lengths) {
+    // head_dim is a template argument, not a parameter: every loop below then has a
+    // compile-time trip count, so nvcc fully unrolls it and folds the address arithmetic.
+    // With it as a runtime int the same loops ran as a dependent chain of indexed shared
+    // loads with loop overhead between them, which is why 6.4 warps per SM were not
+    // hiding the latency.
+    constexpr int head_dim = kHeadDim;
     const int b = blockIdx.x / heads;
     const int head = blockIdx.x - b * heads;
     const int length = lengths[b];
     if (length == 0) return;
     const int dv = threadIdx.x;
-    const int state_size = head_dim * head_dim;
+    constexpr int state_size = head_dim * head_dim;
     // Padded row pitch. The state is read two ways: lane dv walks a column, and lane dv
     // reads row dv. With pitch == head_dim the second pattern puts every lane on one bank
     // when head_dim is a multiple of 32, serialising it; the +1 offset makes both
@@ -924,7 +934,15 @@ __global__ void deltanet_backward_kernel(
     // Read S_pos directly from history. Only S_prev and dS need shared
     // storage, including on devices with a 48 KiB per-block limit.
     float* previous = adjoint + head_dim * pitch;
-    float* normalized_q = previous + head_dim * pitch;
+    // S_pos, staged coalesced. The two products below need it column-wise and row-wise;
+    // reading it from global memory row-wise costs one 128-byte line per lane per element
+    // -- 2,048 sectors per position per block, 1.0 GiB of traffic per DeltaNet layer at
+    // 6M. Staged through shared it is 67 MiB per layer, and the pitched layout keeps both
+    // access patterns bank-conflict free.
+    float* current_state = previous + head_dim * pitch;
+    // When S_pos is not staged, `current_state` is unused and the other scratch vectors
+    // start where it would have: the launch reserves only two pitches in that case.
+    float* normalized_q = kStage ? current_state + head_dim * pitch : current_state;
     float* normalized_k = normalized_q + head_dim;
     float* residual = normalized_k + head_dim;
     float* dy = residual + head_dim;
@@ -969,16 +987,26 @@ __global__ void deltanet_backward_kernel(
         // Stage S_{pos-1} for both column and row products.
         if (has_previous) {
             const float* previous_global = history + (block_base + pos - 1) * state_size;
-#pragma unroll 8
+#pragma unroll
             for (int di = 0; di < head_dim; ++di) {
                 previous[di * pitch + dv] = previous_global[di * head_dim + dv];
+            }
+        }
+        // Same for S_pos, as a linear copy: consecutive lanes take consecutive words, so a
+        // warp fetches one full 128-byte line per instruction instead of one sector per
+        // line.
+        if constexpr (kStage) {
+#pragma unroll
+            for (int i = dv; i < state_size; i += static_cast<int>(blockDim.x)) {
+                const int di = i / head_dim;
+                current_state[di * pitch + (i - di * head_dim)] = current[i];
             }
         }
         __syncthreads();
 
         float prediction = 0.0F;
         if (has_previous) {
-#pragma unroll 8
+#pragma unroll
             for (int di = 0; di < head_dim; ++di) {
                 prediction += normalized_k[di] * previous[di * pitch + dv];
             }
@@ -986,9 +1014,10 @@ __global__ void deltanet_backward_kernel(
         residual[dv] = values[base + dv] - prediction;
 
         float result = 0.0F;
-#pragma unroll 8
+#pragma unroll
         for (int di = 0; di < head_dim; ++di) {
-            result += normalized_q[di] * current[di * head_dim + dv];
+            result += normalized_q[di] *
+                      (kStage ? current_state[di * pitch + dv] : current[di * head_dim + dv]);
         }
         const float upstream = d_out[base + dv];
         const float gate_value = gates[base + dv];
@@ -1000,7 +1029,7 @@ __global__ void deltanet_backward_kernel(
 
         float total = 0.0F;
         // Adjoint update and the dk projection share one traversal of the column.
-#pragma unroll 8
+#pragma unroll
         for (int di = 0; di < head_dim; ++di) {
             float& adjoint_value = adjoint[di * pitch + dv];
             adjoint_value += normalized_q[di] * dy[dv];
@@ -1033,7 +1062,8 @@ __global__ void deltanet_backward_kernel(
             float sum_q = 0.0F;
             float sum_residual = 0.0F;
             for (int d = 0; d < head_dim; ++d) {
-                sum_q += current[dv * head_dim + d] * dy[d];
+                sum_q += (kStage ? current_state[dv * pitch + d] : current[dv * head_dim + d]) *
+                         dy[d];
                 sum_residual += adjoint[dv * pitch + d] * residual[d];
             }
             float sum_k = sum_residual * beta_gate;
@@ -1105,7 +1135,7 @@ __global__ void deltanet_backward_kernel(
         }
         d_values[base + dv] += dr[dv];
 
-#pragma unroll 8
+#pragma unroll
         for (int di = 0; di < head_dim; ++di) {
             adjoint[di * pitch + dv] =
                 decay_gate * adjoint[di * pitch + dv] - normalized_k[di] * dr[dv];
@@ -1266,19 +1296,28 @@ __global__ void adamw_kernel(float* value, float* first, float* second, const fl
     }
 }
 
-__global__ void grad_stats_kernel(const float* data, std::size_t count, double* sum,
-                                  int* nonfinite) {
+struct GradDesc {
+    const float* data;
+    std::size_t count;
+};
+
+// One launch for every gradient. The earlier shape issued a kernel per tensor and
+// each *thread* atomicAdd'ed its partial into one double, so the atomics serialised:
+// 3.0 ms of a 76 ms step at 6M. Blocks now reduce in shared memory and add once, and
+// grid.y names the tensor.
+__global__ void grad_stats_all_kernel(const GradDesc* entries, double* sum, int* nonfinite) {
+    const GradDesc entry = entries[blockIdx.y];
     const std::size_t stride =
         static_cast<std::size_t>(gridDim.x) * static_cast<std::size_t>(blockDim.x);
-    // Accumulate in float per thread: the double version ran at 1/32 issue rate on GP104
-    // and, worse, every block then contended on one atomicAdd. The block total is still
-    // widened to double before the atomic.
+    const std::size_t start =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    // Accumulate in float per thread: the double version ran at 1/32 issue rate on GP104.
+    // The block total is widened to double before the atomic.
     float local = 0.0F;
     int bad = 0;
-    const std::size_t vectors = count / 4;
-    const float4* data4 = reinterpret_cast<const float4*>(data);
-    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         i < vectors; i += stride) {
+    const std::size_t vectors = entry.count / 4;
+    const float4* data4 = reinterpret_cast<const float4*>(entry.data);
+    for (std::size_t i = start; i < vectors; i += stride) {
         const float4 v = data4[i];
         const bool finite_value = v.x >= -FLT_MAX && v.x <= FLT_MAX &&
                                   v.y >= -FLT_MAX && v.y <= FLT_MAX &&
@@ -1290,15 +1329,24 @@ __global__ void grad_stats_kernel(const float* data, std::size_t count, double* 
             local += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
     }
-    for (std::size_t i = vectors * 4 + static_cast<std::size_t>(blockIdx.x) * blockDim.x +
-                          threadIdx.x;
-         i < count; i += stride) {
-        const float value = data[i];
+    for (std::size_t i = vectors * 4 + start; i < entry.count; i += stride) {
+        const float value = entry.data[i];
         if (!(value >= -FLT_MAX && value <= FLT_MAX)) bad = 1;
         else local += value * value;
     }
-    if (local != 0.0F) atomicAdd(sum, static_cast<double>(local));
-    if (bad != 0) atomicExch(nonfinite, 1);
+    const int any_bad = __syncthreads_or(bad);
+    __shared__ float block_total[kThreads];
+    block_total[threadIdx.x] = local;
+    __syncthreads();
+    for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+        if (static_cast<int>(threadIdx.x) < step)
+            block_total[threadIdx.x] += block_total[threadIdx.x + step];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        if (block_total[0] != 0.0F) atomicAdd(sum, static_cast<double>(block_total[0]));
+        if (any_bad != 0) atomicExch(nonfinite, 1);
+    }
 }
 
 struct TrainParam {
@@ -1457,6 +1505,8 @@ struct Replica {
     float* d_tail_memory = nullptr;
     float* d_features = nullptr;
     float2* rope_table = nullptr;
+    GradDesc* grad_descs = nullptr;
+    int grad_desc_count = 0;
     float* flat_grad = nullptr;   // replicate: all gradients, contiguous
     float* flat_value = nullptr;  // replicate: all weights, contiguous
 
@@ -1533,6 +1583,12 @@ Replica::Replica(const CudaTrainConfig& config, std::size_t r, const Plan& layou
         throw std::invalid_argument(
             "CUDA DeltaNet keeps per-row vectors in fixed 64-wide arrays; head_dim above 64 "
             "is not supported");
+    }
+    // The DeltaNet kernels are compiled once per head width so their inner loops unroll.
+    // The shipped geometries are 16 (1M), 32 (6M) and 64 (600M).
+    if (mc.head_dim != 16 && mc.head_dim != 32 && mc.head_dim != 64) {
+        throw std::invalid_argument("CUDA DeltaNet supports head_dim 16, 32 or 64, got " +
+                                    std::to_string(mc.head_dim));
     }
     if (mc.delta_kernel_size < 1 || mc.delta_kernel_size > kMaxConvTaps) {
         throw std::invalid_argument("CUDA convolution backward supports 1.." +
@@ -1615,6 +1671,19 @@ Replica::Replica(const CudaTrainConfig& config, std::size_t r, const Plan& layou
 
     checkpoints.resize(layers);
     host_saved.resize(layers);
+    {
+        std::vector<GradDesc> descriptors;
+        descriptors.reserve(params.size());
+        for (const auto& entry : params)
+            if (entry.owned) descriptors.push_back({entry.grad, entry.count});
+        grad_desc_count = static_cast<int>(descriptors.size());
+        if (grad_desc_count > 0) {
+            const auto bytes = descriptors.size() * sizeof(GradDesc);
+            check(device.allocate(reinterpret_cast<void**>(&grad_descs), bytes),
+                  "malloc gradient descriptors");
+            upload(descriptors.data(), grad_descs, bytes);
+        }
+    }
     if (cfg.replicate) {
         const auto flat_bytes = total_parameters * sizeof(float);
         check(device.allocate(reinterpret_cast<void**>(&flat_grad), flat_bytes),
@@ -1931,12 +2000,24 @@ float* Replica::layer_forward(std::size_t layer, float* dh, bool save_history) {
         s.mixed_input = alloc0(rows * dwidth);
         const int shared_bytes =
             static_cast<int>((state_size + 2 * head_dim) * sizeof(float));
-        deltanet_forward_kernel<<<static_cast<int>(batch * delta_heads),
-                                  static_cast<int>(head_dim), shared_bytes>>>(
-            s.mixed_input, s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
-            static_cast<int>(batch), static_cast<int>(sequence),
-            static_cast<int>(delta_heads), static_cast<int>(head_dim),
-            lengths, save_history);
+        if (head_dim == 16)
+            deltanet_forward_kernel<16><<<static_cast<int>(batch * delta_heads), 16,
+                                          shared_bytes>>>(
+                s.mixed_input, s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
+                static_cast<int>(batch), static_cast<int>(sequence),
+                static_cast<int>(delta_heads), lengths, save_history);
+        else if (head_dim == 32)
+            deltanet_forward_kernel<32><<<static_cast<int>(batch * delta_heads), 32,
+                                          shared_bytes>>>(
+                s.mixed_input, s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
+                static_cast<int>(batch), static_cast<int>(sequence),
+                static_cast<int>(delta_heads), lengths, save_history);
+        else
+            deltanet_forward_kernel<64><<<static_cast<int>(batch * delta_heads), 64,
+                                          shared_bytes>>>(
+                s.mixed_input, s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
+                static_cast<int>(batch), static_cast<int>(sequence),
+                static_cast<int>(delta_heads), lengths, save_history);
         s.mixed = alloc(rows * hidden);
         gemm_nn(s.mixed_input, param(prefix + "deltanet.o").value, s.mixed,
                 static_cast<int>(rows), static_cast<int>(hidden),
@@ -2229,16 +2310,31 @@ void Replica::backward() {
             gemm_tn(s.mixed_input, g.d_mixed, param(prefix + "deltanet.o").grad,
                     static_cast<int>(dwidth), static_cast<int>(hidden),
                     static_cast<int>(rows), 1.0F);
+            // head_dim 64 would need 52 KiB of shared memory for S_prev, dS and S_pos;
+            // Pascal allows 48 KiB per block, so that geometry reads S_pos from global.
+            const bool stage_history = head_dim <= 32;
             const int shared_bytes =
-                static_cast<int>((2 * head_dim * (head_dim + 1) + 9 * head_dim) *
-                                 sizeof(float));
-            deltanet_backward_kernel<<<static_cast<int>(batch * delta_heads),
-                                       static_cast<int>(head_dim), shared_bytes>>>(
-                g.d_cq, g.d_ck, g.d_cv, g.d_zp, g.d_betap, g.d_decayp, g.d_mixed_input,
-                s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
-                static_cast<int>(batch), static_cast<int>(sequence),
-                static_cast<int>(delta_heads), static_cast<int>(head_dim),
-                lengths);
+                static_cast<int>(((stage_history ? 3 : 2) * head_dim * (head_dim + 1) +
+                                  9 * head_dim) * sizeof(float));
+            const dim3 backward_grid(static_cast<unsigned>(batch * delta_heads));
+            if (head_dim == 16)
+                deltanet_backward_kernel<true, 16><<<backward_grid, 16, shared_bytes>>>(
+                    g.d_cq, g.d_ck, g.d_cv, g.d_zp, g.d_betap, g.d_decayp,
+                    g.d_mixed_input, s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
+                    static_cast<int>(batch), static_cast<int>(sequence),
+                    static_cast<int>(delta_heads), lengths);
+            else if (head_dim == 32)
+                deltanet_backward_kernel<true, 32><<<backward_grid, 32, shared_bytes>>>(
+                    g.d_cq, g.d_ck, g.d_cv, g.d_zp, g.d_betap, g.d_decayp,
+                    g.d_mixed_input, s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
+                    static_cast<int>(batch), static_cast<int>(sequence),
+                    static_cast<int>(delta_heads), lengths);
+            else
+                deltanet_backward_kernel<false, 64><<<backward_grid, 64, shared_bytes>>>(
+                    g.d_cq, g.d_ck, g.d_cv, g.d_zp, g.d_betap, g.d_decayp,
+                    g.d_mixed_input, s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
+                    static_cast<int>(batch), static_cast<int>(sequence),
+                    static_cast<int>(delta_heads), lengths);
             const int conv_shared = static_cast<int>(mc.delta_kernel_size * kThreads *
                                                      sizeof(float));
             conv_input_backward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
@@ -2373,12 +2469,14 @@ void Replica::backward() {
 double Replica::gradient_norm(bool* finite) {
     check(cudaMemset(norm_sum, 0, sizeof(double)), "clear norm");
     check(cudaMemset(nonfinite, 0, sizeof(int)), "clear flag");
-    for (const auto& entry : params) {
-        if (!entry.owned) continue;
-        grad_stats_kernel<<<blocks_for(entry.count), kThreads>>>(entry.grad, entry.count,
-                                                                 norm_sum, nonfinite);
+    if (grad_desc_count > 0) {
+        // 16 columns of blocks per tensor: enough to fill 20 SMs from the 1.18M-element
+        // embedding, and small tensors simply retire a block in a few loads.
+        const int columns = std::min(16, blocks_for(1024));
+        grad_stats_all_kernel<<<dim3(columns, grad_desc_count), kThreads>>>(
+            grad_descs, norm_sum, nonfinite);
+        check(cudaGetLastError(), "gradient stats launch");
     }
-    check(cudaGetLastError(), "gradient stats launch");
     double sum = 0.0;
     int bad = 0;
     download(&sum, norm_sum, sizeof(double));
