@@ -140,6 +140,7 @@ void usage() {
         << "  --shard path          memory-mapped CTOK input (repeatable)\n"
         << "  --shard-weight F      sampling multiplier for the preceding shard\n"
         << "  --devices 0,1         visible GPU indices (default 0)\n"
+        << "  --replicate           data-parallel: full model per GPU, split the batch\n"
         << "  --micro-batch N       maximum rows per GPU per pass (default automatic)\n"
         << "  --vram-mb N           per-device allocation limit in MiB\n"
         << "  --ram-mb N            total host offload limit in MiB\n"
@@ -224,6 +225,8 @@ Options parse(int argc, char** argv) {
                 if (comma == std::string::npos) break;
                 start = comma + 1;
             }
+        } else if (flag == "--replicate") {
+            options.gpu.replicate = true;
         } else if (flag == "--shard") {
             options.shards.push_back({next(i), 1.0});
         } else if (flag == "--shard-weight") {
@@ -633,6 +636,10 @@ int main(int argc, char** argv) {
                               << " emb " << p.embedding_backward << " gnorm " << p.gradient_norm
                               << " reduce " << p.reduction << " adamw " << p.optimizer
                               << " transfer MiB " << (p.transferred_bytes / 1048576.0) << '\n'
+                              << "          layers: setup " << p.layer_setup
+                              << " ffn_bwd " << p.layer_ffn_backward
+                              << " kernel_bwd " << p.layer_kernel_backward
+                              << " proj_bwd " << p.layer_project_backward << '\n'
                               << gpu.memory_report();
                 }
             }

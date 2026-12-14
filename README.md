@@ -240,9 +240,10 @@ laptop, so the GPU matmul path is ~165x the parallel CPU path and ~780x the sing
 ### GPU training: `chimera_gpu_train`
 
 The GPU trainer has its own forward and backward kernels. Use `--check` to compare loss and
-gradients with CPU autograd. Add `--devices 0,1` for two GPUs. The global batch can span
-multiple passes per device. [Memory policies and examples](docs/multi-gpu.md) cover the
-new settings. The measurements below were collected on the earlier single-GPU trainer.
+gradients with CPU autograd. Add `--devices 0,1 --replicate` for data-parallel training on two
+GPUs, or plain `--devices 0,1` to shard layers when the model does not fit one card. The global
+batch can span multiple passes per device. [Memory policies and examples](docs/multi-gpu.md)
+cover the settings. The measurements below were collected on the earlier single-GPU trainer.
 
 ```sh
 # On the rented box, from the repository root.
@@ -363,11 +364,10 @@ Documented limits:
   this uses 35,584 bytes of dynamic shared memory per block.
 * the two DeltaNet gate scalars (`d_beta`, `d_decay`) are sums over the whole
   `head_dim x head_dim` state block. Each lane holds one column, so they are completed with a
-  doubling tree in shared memory -- one barrier per level -- rather than the `head_dim^2`
-  serial loop on lane 0 that the first correct version used. That loop was issued by the whole
-  warp and predicated off in every lane but one: 2,048 iterations per position at `head_dim`
-  32. A warp shuffle would be cheaper still, but it is only defined for a full warp and the
-  1M geometry runs `head_dim` 16;
+* the gate scalars the DeltaNet backward needs are two sums over the whole `head_dim x
+  head_dim` block. At 16 or 32 lanes the reduction is `__shfl_down_sync` with an explicit
+  width, so it is correct for the 1M geometry's half-warp and costs no barriers; a 64-lane
+  block (600M) still uses the doubling tree in shared memory because it spans two warps;
 * `head_dim` is capped at 64 because the per-row scratch vectors are fixed 64-wide. The
   shipped geometries run 16 (1M), 32 (6M) and 64 (600M);
 * the DeltaNet adjoint needs every intermediate state, i.e.
@@ -440,6 +440,26 @@ attention backward `atomicAdd`ed three times per key, so more threads meant more
 same addresses. That is what the three-pass rewrite removes; until it is measured on the card,
 batch 10 is the setting to keep.
 
+#### Current numbers (2026-12-14, two GTX 1080s)
+
+6M, sequence 128, activations kept, FP32. One card, batch 16: **26.2-26.4 ktok/s**, 76 ms per
+step (forward 22 ms, backward 54 ms, AdamW 1 ms). Inside the backward: DeltaNet and conv kernels
+26 ms, FFN 14 ms, projections 9 ms.
+
+Two cards in `--replicate` mode (full model per card, batch split, one contiguous all-reduce):
+
+| global batch | per card | two cards | one card at that batch | speed-up |
+|---:|---:|---:|---:|---:|
+| 16 x 128 | 8 rows | **31.7 ktok/s** | 26.4 ktok/s | 1.20x |
+| 32 x 128 | 16 rows | **42.6 ktok/s** | 23.1 ktok/s | 1.84x |
+
+The 46 MB all-reduce and weight publish take ~9 ms per step, so scaling is below 2x. Layer
+sharding (`--devices` without `--replicate`) is the mode for models that do not fit one card;
+at 6M it reaches only 2.4 ktok/s because per-layer peer transfers dominate.
+
+`--profile` is per step and now also splits the backward into activation setup, FFN, the layer
+kernel (DeltaNet or attention plus convolutions) and the projections.
+
 ### BPE training: two methods, two backends
 
 `chimera_bpe_gpu` has two algorithms, each with a host and a device implementation.
@@ -501,9 +521,8 @@ fit a vocabulary on the first 2 MiB of TinyStories and start a fresh training ru
 build/chimera_bpe --method bytegram-word --input stories.txt --limit-bytes 2097152 \
   --vocab 4096 --output bytegram-word.tok
 build/chimera_gpu_train --model configs/chimera-6m.json --data stories.txt \
-  --tokenizer bytegram-word.tok --devices 0,1 --batch 8 --micro-batch 2 --sequence 32 \
-  --seed 1234 --activations recompute --auto-offload --vram-mb 7168 --ram-mb 6144 \
-  --lr 0.003 --min-lr 0.0001 --weight-decay 0.01 --schedule cosine --warmup 10 \
+  --tokenizer bytegram-word.tok --devices 0,1 --replicate --batch 16 --sequence 32 \
+  --seed 1234 --lr 0.003 --min-lr 0.0001 --weight-decay 0.01 --schedule cosine --warmup 10 \
   --steps 100 --checkpoint chimera-6m-bytegram-word.ckpt --checkpoint-every 50 --save
 ```
 

@@ -208,14 +208,21 @@ CONFIRMED
 - **Measured:** held-out TinyStories (2 MiB, vocab 4096): `bytegram-word` 4.4509 bytes/token in
   0.30 s, `bytegram` 4.0664 in 0.71 s, BPE `word` 4.3421 in 6.70 s.
 
-### D22 — Multi-GPU training is single-host synchronous layer sharding — CONFIRMED
+### D22 — Multi-GPU training is single-host and synchronous, with two modes — CONFIRMED
 
-- **Evidence:** `22d99c4`, `docs/multi-gpu.md`, `--devices 0,1`. One process, one checkpoint, no
-  NCCL. Embeddings/Engram/controller/final norm replicated; layer tensors owned by one device;
-  gradients reduced on the owner with bounded transfers.
-- **Measured:** 6M two-GPU `--check` PASS (loss rel 9e-8, worst grad 7.2e-6); 60 steps at
-  17.66 steps/s (2,418–2,485 tok/s) and a 100-step run at 18.2 steps/s, batch 4 × 32, micro-batch
-  1, `--activations recompute`.
+- **Evidence:** `22d99c4` (layer sharding) and the `--replicate` data-parallel mode. One process,
+  one checkpoint, no NCCL. Sharding: embeddings/Engram/controller/final norm replicated, layer
+  tensors owned by one device, gradients reduced on the owner with bounded transfers. Replicate:
+  full model per device, batch split, rank 0 owns AdamW, one contiguous packed all-reduce and
+  weight publish per step.
+- **Measured, sharding:** 6M two-GPU `--check` PASS (loss rel 9e-8, worst grad 7.2e-6); 60 steps
+  at 17.66 steps/s (2,418–2,485 tok/s), batch 4 × 32, micro-batch 1, `--activations recompute`.
+  Per-layer peer transfers dominate a small model.
+- **Measured, replicate:** 6M two-GPU `--check` PASS (loss rel 1.1e-7, worst grad 2.2e-5);
+  **42.6 ktok/s at global batch 32** (16 rows per card) and 31.7 ktok/s at batch 16, against
+  23.1 and 26.4 ktok/s on one card at the same shapes — **1.84× and 1.20×**. The 46 MB
+  all-reduce plus weight publish costs ~9 ms of a ~48 ms step. Scaling is below 2× because the
+  reduction is not overlapped with the backward.
 
 ### D23 — Host offload and activation policies are explicit, budgeted options — CONFIRMED
 
@@ -262,7 +269,8 @@ CONFIRMED
 | BPE 32 MB slice vs full corpus | tokenizer quality | 4.36892 bytes/token on the full corpus | 32 MB slice |
 | BPE `stream` | reference algorithm | hours on 200 MB | only for verification |
 | 1M, batch 1×5 / 2×8 / 2×12 | emulator parity | loss matched to printed digits | as a test |
-| 2× GTX 1080, 6M, batch 4 × 32 | two-GPU sharding + offload | `--check` PASS; 17.66–18.2 steps/s, 2,418–2,485 tok/s | candidate for the next run |
+| 2× GTX 1080, 6M, global batch 32 × 128 | two-GPU replication | `--check` PASS; 42.6 ktok/s (1.84× one card) | recommended multi-GPU shape |
+| 2× GTX 1080, 6M, batch 4 × 32 | two-GPU sharding | `--check` PASS; 17.7–18.2 steps/s, 2,418–2,485 tok/s | layer sharding is for models that do not fit one card |
 | 600M, batch 1 × 4, one GTX 1080 | 600M gate with host moments | PASS, loss rel 8e-8, worst grad 3.4e-5 | as the correctness gate |
 | TinyStories 2 MiB, vocab 4096 | ByteGram vs BPE | 4.07 / 4.45 vs 4.34 bytes/token; 0.7 / 0.3 s vs 6.7 s | tokenizer candidate |
 
@@ -539,6 +547,8 @@ silent.
 | 18.2 steps/s | 6M, 2× GTX 1080, batch 4 × 32, micro-batch 1, recompute, 100-step run, `22d99c4` |
 | 17.66 steps/s / 2,418–2,485 tok/s | same shape, 60-step run; use this range |
 | 0.31 steps/s | 600M, one GTX 1080, batch 1 × 4, moments in RAM; optimizer 2.88 s of the 3.23 s step |
+| 42.6 / 31.7 ktok/s | 6M replicate on 2× GTX 1080 at global batch 32 / 16; 1.84× / 1.20× one card |
+| 46.5 MB / ~9 ms | replicate all-reduce + weight publish per step at 6M, PCIe-staged (no GPUDirect) |
 | 9e-8 / 7.2e-6 | two-GPU 6M `--check` loss relative / worst gradient relative |
 | 8e-8 / 3.4e-5 | 600M one-step `--check` loss relative / worst gradient relative, batch 1 × 4, one GTX 1080 |
 | 5.04 GiB host | 600M AdamW moments offloaded to pinned RAM in the gate |

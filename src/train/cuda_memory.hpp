@@ -101,9 +101,18 @@ struct Plan {
             const auto n = p.value.numel();
             const auto bytes = n * sizeof(float);
             auto& t = tensors[i];
-            t.owner = std::min_element(loads.begin(), loads.end()) - loads.begin();
+            if (cfg.replicate) {
+                // One optimizer owner keeps the update order identical to one GPU.
+                t.owner = 0;
+            } else {
+                t.owner = std::min_element(loads.begin(), loads.end()) - loads.begin();
+            }
             t.layer = p.name.find("layers.") == 0 ? std::stoull(p.name.substr(7)) : layers;
-            const bool shared = t.layer == layers;
+            // `shared` means the weight copy is resident on every device. Data-parallel
+            // replication is exactly that for every tensor: full weights per device,
+            // optimizer state still owned by one rank, reduced gradients, published
+            // weights.
+            const bool shared = cfg.replicate || t.layer == layers;
             if (!shared) {
                 t.offset = sizes.at(t.layer);
                 sizes[t.layer] += aligned(bytes);
@@ -125,7 +134,7 @@ struct Plan {
             }
         }
         for (auto& b : budgets) {
-            if (ranks > 1 || cfg.offload_weights)
+            if ((ranks > 1 || cfg.offload_weights) && !cfg.replicate)
                 b.staging = 2 * *std::max_element(sizes.begin(), sizes.end());
             if (cfg.offload_optimizer) b.host += 2 * chunk * sizeof(float);
         }

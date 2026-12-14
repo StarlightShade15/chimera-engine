@@ -21,11 +21,11 @@ hardware. A design document is not completion.
 | 7 | GPU inference | **NOT STARTED** | no decode kernels; trainer only |
 | 8 | Engram implementation | **DONE in training and CPU inference** | hashed lookup, project, gate, scatter-add; GPU decode lookup missing |
 | 9 | Hybrid attention implementation | **DONE** | DeltaNet + sparse GQA on both paths; fixed historical blocks |
-| 10 | Training pipeline | **DONE for 6M, with gaps** | schedules, sharding, offload, replay on GPU; no validation split, no TokenShard CLI, no BF16 |
+| 10 | Training pipeline | **DONE for 6M, with gaps** | schedules, sharding, data-parallel replicas, offload, replay on GPU; no validation split, no TokenShard CLI, no BF16 |
 | 11 | Small-scale training experiments | **PARTIAL** | one 30k-step 6M run; no ablations; undertrained |
 | 12 | Full pretraining | **NOT STARTED** | 600M never trained |
 | 13 | Instruction tuning | **NOT STARTED** | no SFT, no chat format, no preference optimisation |
-| 14 | Optimization and benchmarking | **ONGOING** | CPU decode 2.6×; 6M two-GPU 17.7–18.2 steps/s; per-commit CUDA profiles still missing |
+| 14 | Optimization and benchmarking | **ONGOING** | CPU decode 2.6×; 6M two-GPU replicate 42.6 ktok/s (1.84×); per-commit CUDA profiles still missing |
 | 15 | Production-ready inference API | **NOT STARTED** | no HTTP, OpenAI API, batching or client |
 
 The repository's own eight milestones (`docs/architecture.md`) map onto these: M1 tensor core →
@@ -203,7 +203,8 @@ production → stage 15.
   3. `TokenShard`/`TokenDataset` in the CLI (mixtures, validation).
   4. BF16 with FP32 master weights — prerequisite for 600M on < 24 GiB.
   5. Per-group optimizer settings (Engram vs backbone).
-  6. Multi-node data parallel — single-host sharding exists in `22d99c4`.
+  6. Multi-node data parallel — single-host sharding and `--replicate` exist (`22d99c4` plus the
+   replicate commit).
 - **Done since the first roadmap draft:** GPU schedules (`--schedule`, `--warmup`, `--min-lr`),
   synchronous 1–2 GPU sharding (`--devices`, `--micro-batch`), host offload and activation
   policies, checkpoint replay, `--checkpoint-layers` on the CPU trainer.
@@ -265,7 +266,8 @@ production → stage 15.
   hardware and the shape.
 - **Done so far:** CPU decode 105 → 345–480 tok/s (2.6–4.5×); DeltaNet 2.8× on the 1080;
   attention backward atomics removed (27,750 tok/s at batch 10); BPE 17.7× GPU vs CPU; fused and
-  double-buffered DeltaNet kernels; 6M two-GPU 17.66–18.2 steps/s (2,418–2,485 tok/s) on 2× GTX 1080;
+  double-buffered DeltaNet kernels; 6M replicate on 2× GTX 1080 42.6 ktok/s (1.84× one card),
+  layer-sharded run 17.66–18.2 steps/s;
 600M batch 1 × 4 step measured at 0.31 steps/s with offloaded moments.
 - **Blockers:** `22d99c4` has parity and one 100-step timing on two 1080s; the three earlier CUDA
   commits (`d17cd0a`, `5f4e214`, `c34ee29`) were never re-profiled individually, so per-section

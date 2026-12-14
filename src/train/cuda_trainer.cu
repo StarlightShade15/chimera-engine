@@ -436,10 +436,16 @@ __global__ void conv_forward_kernel(float* out, const float* input,
     }
 }
 
-__global__ void conv_backward_kernel(float* d_input, float* d_weights,
-                                     const float* d_output, const float* input,
-                                     const float* weights, int batch, int sequence,
-                                     int width, int kernel, const int* lengths) {
+constexpr int kMaxConvTaps = 8;
+
+// Deterministic convolution backward, split in two. The previous single kernel made
+// two atomicAdds per element per tap (~4M atomics for one DeltaNet layer at 6M), which
+// made the conv pair the largest kernel in the step. d_input is a pure gather, so each
+// element is written exactly once with no atomics; d_weights reduces all rows for one
+// channel in a block and then adds the tap totals once per channel.
+__global__ void conv_input_backward_kernel(float* d_input, const float* d_output,
+                                           const float* weights, int batch, int sequence,
+                                           int width, int kernel, const int* lengths) {
     const int stride = gridDim.x * blockDim.x;
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < batch * sequence * width;
          index += stride) {
@@ -447,30 +453,71 @@ __global__ void conv_backward_kernel(float* d_input, float* d_weights,
         const int channel = index - row * width;
         const int b = row / sequence;
         const int pos = row - b * sequence;
+        if (pos >= lengths[b]) {
+            d_input[index] = 0.0F;
+            continue;
+        }
+        float total = 0.0F;
+        const int limit = min(kernel, lengths[b] - pos);
+        for (int tap = 0; tap < limit; ++tap) {
+            total += d_output[(row + tap) * width + channel] * weights[channel * kernel + tap];
+        }
+        d_input[index] = total;
+    }
+}
+
+__global__ void conv_weight_backward_kernel(float* d_weights, const float* d_output,
+                                            const float* input, int batch, int sequence,
+                                            int width, int kernel, const int* lengths) {
+    const int channel = blockIdx.x;
+    extern __shared__ float partial[];
+    float local[kMaxConvTaps];
+    for (int tap = 0; tap < kernel; ++tap) local[tap] = 0.0F;
+    for (int row = threadIdx.x; row < batch * sequence; row += blockDim.x) {
+        const int b = row / sequence;
+        const int pos = row - b * sequence;
         if (pos >= lengths[b]) continue;
-        const float upstream = d_output[index];
-        for (int tap = 0; tap < kernel && tap <= pos; ++tap) {
-            atomicAdd(&d_weights[channel * kernel + tap],
-                      upstream * input[(row - tap) * width + channel]);
-            atomicAdd(&d_input[(row - tap) * width + channel],
-                      upstream * weights[channel * kernel + tap]);
+        const float upstream = d_output[row * width + channel];
+        const int limit = min(kernel, pos + 1);
+        for (int tap = 0; tap < limit; ++tap)
+            local[tap] += upstream * input[(row - tap) * width + channel];
+    }
+    for (int tap = 0; tap < kernel; ++tap) partial[tap * blockDim.x + threadIdx.x] = local[tap];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int tap = 0; tap < kernel; ++tap) {
+            float total = 0.0F;
+            for (int t = 0; t < static_cast<int>(blockDim.x); ++t)
+                total += partial[tap * blockDim.x + t];
+            d_weights[channel * kernel + tap] += total;
         }
     }
 }
 
-__device__ void rope_angle(int pos, int pair, int head_dim, double theta, float& cosine,
-                           float& sine) {
-    const double angle = static_cast<double>(pos) /
-                         pow(theta, static_cast<double>(2 * pair) /
-                                        static_cast<double>(head_dim));
-    cosine = static_cast<float>(cos(angle));
-    sine = static_cast<float>(sin(angle));
+// cos/sin for every (position, pair). GP104 executes double transcendentals at 1/64 of
+// fp32 rate, so evaluating pow/cos/sin per element inside rope_forward/rope_backward was
+// most of the attention layer's forward and backward time; the table is built once per
+// replica and read as float2. Values are rounded to float exactly like the per-element
+// version, so the arithmetic is bit-identical.
+__global__ void rope_table_kernel(float2* table, int positions, int head_dim, double theta) {
+    const int pairs = head_dim / 2;
+    const int total = positions * pairs;
+    for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < total;
+         index += gridDim.x * blockDim.x) {
+        const int pos = index / pairs;
+        const int pair = index - pos * pairs;
+        const double angle = static_cast<double>(pos) /
+                             pow(theta, static_cast<double>(2 * pair) /
+                                            static_cast<double>(head_dim));
+        table[index] = make_float2(static_cast<float>(cos(angle)),
+                                   static_cast<float>(sin(angle)));
+    }
 }
 
 // Every thread owns one rotation pair, so the interleaved layout is written exactly
 // once. Indexing by pair instead of by element is what makes that true.
-__global__ void rope_forward_kernel(float* out, const float* input, int rows,
-                                    int sequence, int heads, int head_dim, double theta) {
+__global__ void rope_forward_kernel(float* out, const float* input, const float2* table,
+                                    int rows, int sequence, int heads, int head_dim) {
     const int pairs = head_dim / 2;
     const int width = heads * head_dim;
     const std::size_t total = static_cast<std::size_t>(rows) * heads * pairs;
@@ -485,18 +532,16 @@ __global__ void rope_forward_kernel(float* out, const float* input, int rows,
         const int row = rest / heads;
         const int pos = row % sequence;
         const int base = row * width + head * head_dim + 2 * pair;
-        float cosine = 0.0F;
-        float sine = 0.0F;
-        rope_angle(pos, pair, head_dim, theta, cosine, sine);
+        const float2 rotation = table[pos * pairs + pair];
         const float even = input[base];
         const float odd = input[base + 1];
-        out[base] = even * cosine - odd * sine;
-        out[base + 1] = even * sine + odd * cosine;
+        out[base] = even * rotation.x - odd * rotation.y;
+        out[base + 1] = even * rotation.y + odd * rotation.x;
     }
 }
 
-__global__ void rope_backward_kernel(float* d_input, const float* grad, int rows,
-                                     int sequence, int heads, int head_dim, double theta) {
+__global__ void rope_backward_kernel(float* d_input, const float* grad, const float2* table,
+                                     int rows, int sequence, int heads, int head_dim) {
     const int pairs = head_dim / 2;
     const int width = heads * head_dim;
     const std::size_t total = static_cast<std::size_t>(rows) * heads * pairs;
@@ -511,13 +556,11 @@ __global__ void rope_backward_kernel(float* d_input, const float* grad, int rows
         const int row = rest / heads;
         const int pos = row % sequence;
         const int base = row * width + head * head_dim + 2 * pair;
-        float cosine = 0.0F;
-        float sine = 0.0F;
-        rope_angle(pos, pair, head_dim, theta, cosine, sine);
+        const float2 rotation = table[pos * pairs + pair];
         const float even = grad[base];
         const float odd = grad[base + 1];
-        d_input[base] = even * cosine + odd * sine;
-        d_input[base + 1] = -even * sine + odd * cosine;
+        d_input[base] = even * rotation.x + odd * rotation.y;
+        d_input[base + 1] = -even * rotation.y + odd * rotation.x;
     }
 }
 
@@ -836,13 +879,26 @@ __global__ void deltanet_forward_kernel(float* out, float* history,
         if (store_history) {
             float* slot = history +
                 ((static_cast<std::size_t>(b) * heads + head) * sequence + pos) * state_size;
-            for (int di = 0; di < head_dim; ++di) {
-                slot[di * head_dim + dv] = state[di * head_dim + dv];
+            // Coalesced copy out of the shared state. The forward keeps the state
+            // unpitched (pitch == head_dim), so the element index is the same.
+            for (int i = dv; i < state_size; i += blockDim.x) {
+                slot[i] = state[i];
             }
         }
         // The next position overwrites the normalised pair; nobody may still be reading it.
         __syncthreads();
     }
+}
+
+// Sum across one or two warps without shared memory or __syncthreads. `width` is the
+// block size (16 or 32 for the shipped geometries); every lane returns the total.
+// This is a portable warp primitive, not a lockstep assumption: it works under
+// independent thread scheduling because the mask names the participants.
+__device__ float warp_sum(float value, int width) {
+    const unsigned mask = width >= 32 ? 0xffffffffu : (1u << width) - 1u;
+    for (int offset = width / 2; offset > 0; offset >>= 1)
+        value += __shfl_down_sync(mask, value, offset, width);
+    return __shfl_sync(mask, value, 0, width);
 }
 
 __global__ void deltanet_backward_kernel(
@@ -990,26 +1046,37 @@ __global__ void deltanet_backward_kernel(
             d_normalized_k[dv] = sum_k;
         }
 
-        // Reduce both partials with a doubling tree in shared memory: exact for any
-        // head_dim, and one barrier per level. A warp shuffle would be cheaper but only
-        // defined for a full warp, and the 1M geometry uses head_dim 16.
-        gate_beta[dv] = beta_partial;
-        gate_gamma[dv] = gamma_partial;
-        for (int stride = 1; stride < head_dim; stride <<= 1) {
-            __syncthreads();
-            if ((dv & (2 * stride - 1)) == 0 && dv + stride < head_dim) {
-                gate_beta[dv] += gate_beta[dv + stride];
-                gate_gamma[dv] += gate_gamma[dv + stride];
+        // Reduce both partials. A single warp (head_dim 16 or 32) uses shuffles: five
+        // shared-memory round trips and five barriers per position disappear. head_dim 64
+        // spans two warps, so it keeps the doubling tree.
+        float gate_beta_total = beta_partial;
+        float gate_gamma_total = gamma_partial;
+        if (blockDim.x <= 32) {
+            const unsigned mask = 0xffffffffu;
+            __syncwarp(mask);
+            gate_beta_total = warp_sum(beta_partial, static_cast<int>(blockDim.x));
+            gate_gamma_total = warp_sum(gamma_partial, static_cast<int>(blockDim.x));
+        } else {
+            gate_beta[dv] = beta_partial;
+            gate_gamma[dv] = gamma_partial;
+            for (int stride = 1; stride < head_dim; stride <<= 1) {
+                __syncthreads();
+                if ((dv & (2 * stride - 1)) == 0 && dv + stride < head_dim) {
+                    gate_beta[dv] += gate_beta[dv + stride];
+                    gate_gamma[dv] += gate_gamma[dv + stride];
+                }
             }
+            // Publishes the two scalars and d_normalized_q/k with one barrier.
+            __syncthreads();
+            gate_beta_total = gate_beta[0];
+            gate_gamma_total = gate_gamma[0];
         }
-        // Publishes the two scalars and d_normalized_q/k with one barrier.
-        __syncthreads();
 
         if (dv == 0) {
-            d_beta[gate_row] += gate_beta[0] * beta_gate * (1.0F - beta_gate);
+            d_beta[gate_row] += gate_beta_total * beta_gate * (1.0F - beta_gate);
             if (has_previous) {
                 d_decay[gate_row] +=
-                    gate_gamma[0] * decay_gate * (1.0F - decay_gate);
+                    gate_gamma_total * decay_gate * (1.0F - decay_gate);
             }
         }
 
@@ -1389,6 +1456,9 @@ struct Replica {
     float* d_tail_final = nullptr;
     float* d_tail_memory = nullptr;
     float* d_features = nullptr;
+    float2* rope_table = nullptr;
+    float* flat_grad = nullptr;   // replicate: all gradients, contiguous
+    float* flat_value = nullptr;  // replicate: all weights, contiguous
 
     // Section timing. start_marks() stamps the clock; mark(slot) synchronises and adds
     // the elapsed interval to `slot`. All no-ops unless profile_sections is set.
@@ -1396,6 +1466,7 @@ struct Replica {
     std::chrono::steady_clock::time_point last_mark{};
     void start_marks();
     void mark(double& slot);
+    double lap(std::chrono::steady_clock::time_point& since);
 
     Replica(const CudaTrainConfig& config, std::size_t r, const Plan& layout,
             const TrainableChimera& host);
@@ -1463,6 +1534,10 @@ Replica::Replica(const CudaTrainConfig& config, std::size_t r, const Plan& layou
             "CUDA DeltaNet keeps per-row vectors in fixed 64-wide arrays; head_dim above 64 "
             "is not supported");
     }
+    if (mc.delta_kernel_size < 1 || mc.delta_kernel_size > kMaxConvTaps) {
+        throw std::invalid_argument("CUDA convolution backward supports 1.." +
+                                    std::to_string(kMaxConvTaps) + " taps");
+    }
     batch = cfg.batch;
     sequence = cfg.sequence;
     rows = batch * sequence;
@@ -1514,7 +1589,9 @@ Replica::Replica(const CudaTrainConfig& config, std::size_t r, const Plan& layou
                 check(cudaMemset(pointer, 0, bytes), "initialize buffer");
             };
             if (t.layer < layers) layer_indices[t.layer].push_back(params.size());
-            if (t.layer == layers || (entry.owned && !cfg.offload_weights)) {
+            // Shared tensors are resident everywhere. In replicate mode so is every
+            // layer tensor; otherwise only the owner keeps a device copy.
+            if (t.layer == layers || cfg.replicate || (entry.owned && !cfg.offload_weights)) {
                 allocate(entry.value);
                 upload(parameter->value.data().data(), entry.value, bytes);
             } else if (entry.owned) {
@@ -1538,6 +1615,13 @@ Replica::Replica(const CudaTrainConfig& config, std::size_t r, const Plan& layou
 
     checkpoints.resize(layers);
     host_saved.resize(layers);
+    if (cfg.replicate) {
+        const auto flat_bytes = total_parameters * sizeof(float);
+        check(device.allocate(reinterpret_cast<void**>(&flat_grad), flat_bytes),
+              "malloc flat gradients");
+        check(device.allocate(reinterpret_cast<void**>(&flat_value), flat_bytes),
+              "malloc flat values");
+    }
     if (plan.policy == ActivationPolicy::Host)
         for (std::size_t i = 0; i < layers; ++i)
             host_saved[i] = device.pin(plan.layer_bytes[i]);
@@ -1557,6 +1641,16 @@ Replica::Replica(const CudaTrainConfig& config, std::size_t r, const Plan& layou
     check(device.allocate(reinterpret_cast<void**>(&loss), sizeof(float)), "malloc loss");
     check(device.allocate(reinterpret_cast<void**>(&norm_sum), sizeof(double)), "malloc norm");
     check(device.allocate(reinterpret_cast<void**>(&nonfinite), sizeof(int)), "malloc flag");
+    {
+        const int pairs = head_dim / 2;
+        const std::size_t entries = static_cast<std::size_t>(sequence) * pairs;
+        check(device.allocate(reinterpret_cast<void**>(&rope_table), entries * sizeof(float2)),
+              "malloc rope table");
+        rope_table_kernel<<<blocks_for(entries), kThreads>>>(rope_table, static_cast<int>(sequence),
+                                                             static_cast<int>(head_dim),
+                                                             mc.rope_theta);
+        check(cudaGetLastError(), "rope table launch");
+    }
     if (historical_count > 0) {
         std::vector<int> host_blocks;
         for (auto block : mc.historical_attention_blocks) {
@@ -1660,6 +1754,17 @@ void Replica::mark(double& slot) {
     last_mark = now;
 }
 
+// Like mark(), but advances only the caller's own timestamp. Used for nested
+// layer sections so the enclosing full-layer slot still measures the whole layer.
+double Replica::lap(std::chrono::steady_clock::time_point& since) {
+    if (!cfg.profile_sections) return 0.0;
+    check(cudaDeviceSynchronize(), "profile sync");
+    const auto now = std::chrono::steady_clock::now();
+    const double elapsed = std::chrono::duration<double>(now - since).count();
+    since = now;
+    return elapsed;
+}
+
 void Replica::ensure_backward_buffers() {
     if (buffers_ready) return;
     d_tail_hidden = alloc(rows * hidden);
@@ -1714,7 +1819,7 @@ void Replica::ensure_backward_buffers() {
 // Two slots are enough because layers execute in order. The copy stream
 // waits until the compute stream has consumed the previous occupant.
 void Replica::prefetch(std::size_t layer) {
-    if (!staging) return;
+    if (!staging || cfg.replicate) return;
     auto slot = layer % 2;
     check(cudaStreamWaitEvent(device.copies, device.consumed[slot], 0), "reuse weights");
     for (auto i : layer_indices[layer]) {
@@ -1854,11 +1959,11 @@ float* Replica::layer_forward(std::size_t layer, float* dh, bool save_history) {
         s.rq = alloc(rows * qwidth);
         s.rk = alloc(rows * kwidth);
         rope_forward_kernel<<<blocks_for(rows * qwidth / 2), kThreads>>>(
-            s.rq, s.qp, static_cast<int>(rows), static_cast<int>(sequence),
-            static_cast<int>(heads), static_cast<int>(head_dim), mc.rope_theta);
+            s.rq, s.qp, rope_table, static_cast<int>(rows), static_cast<int>(sequence),
+            static_cast<int>(heads), static_cast<int>(head_dim));
         rope_forward_kernel<<<blocks_for(rows * kwidth / 2), kThreads>>>(
-            s.rk, s.kp, static_cast<int>(rows), static_cast<int>(sequence),
-            static_cast<int>(kv_heads), static_cast<int>(head_dim), mc.rope_theta);
+            s.rk, s.kp, rope_table, static_cast<int>(rows), static_cast<int>(sequence),
+            static_cast<int>(kv_heads), static_cast<int>(head_dim));
         s.probabilities = alloc(rows * heads * attn_capacity);
         s.mixed_input = alloc0(rows * qwidth);
         attention_forward_kernel<<<blocks_for(rows * heads), kThreads>>>(
@@ -2036,6 +2141,7 @@ void Replica::backward() {
     prefetch(layers - 1);
     const auto spare = work.front().d_next;
     for (std::size_t layer_index = layers; layer_index-- > 0;) {
+        auto layer_clock = std::chrono::steady_clock::now();
         activate(layer_index, true);
         if (plan.policy == ActivationPolicy::Recompute) {
             // The final norm has already consumed hidden_last.
@@ -2048,6 +2154,7 @@ void Replica::backward() {
             upload(host_saved[layer_index], arena + layer_base, bytes);
             section.transferred_bytes += bytes;
         }
+        section.layer_setup += lap(layer_clock);
         Saved& s = saved[layer_index];
         Backward& g = work[layer_index];
         g.d_next = dh == d_tail_hidden ? spare : d_tail_hidden;
@@ -2059,7 +2166,7 @@ void Replica::backward() {
         zero(g.d_ffnout, rows * hidden);
         zero(g.d_fgate, rows * ffn);
         zero(g.d_fup, rows * ffn);
-        zero(g.d_product, rows * ffn);
+        // d_product is written by the transposed down-projection below, not accumulated.
         zero(g.d_activated, rows * ffn);
         zero(g.d_gates, rows * 3);
         zero(g.d_gates2, rows * 3);
@@ -2105,6 +2212,7 @@ void Replica::backward() {
         residual_mix_backward_kernel<<<blocks_for(rows * hidden), kThreads>>>(
             g.d_next, d_memory, g.d_mixed, g.d_gates, g.d_updated, memory, s.mixed,
             s.gates, static_cast<int>(rows), static_cast<int>(hidden), 0, 1);
+        section.layer_ffn_backward += lap(layer_clock);
 
         if (deltanet) {
             const std::size_t dwidth = delta_heads * head_dim;
@@ -2131,27 +2239,37 @@ void Replica::backward() {
                 static_cast<int>(batch), static_cast<int>(sequence),
                 static_cast<int>(delta_heads), static_cast<int>(head_dim),
                 lengths);
-            zero(g.d_qp, rows * dwidth);
-            zero(g.d_kp, rows * dwidth);
-            zero(g.d_vp, rows * dwidth);
-            conv_backward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
-                g.d_qp, param(prefix + "deltanet.q_conv").grad, g.d_cq, s.qp,
-                param(prefix + "deltanet.q_conv").value, static_cast<int>(batch),
-                static_cast<int>(sequence), static_cast<int>(dwidth),
+            const int conv_shared = static_cast<int>(mc.delta_kernel_size * kThreads *
+                                                     sizeof(float));
+            conv_input_backward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
+                g.d_qp, g.d_cq, param(prefix + "deltanet.q_conv").value,
+                static_cast<int>(batch), static_cast<int>(sequence), static_cast<int>(dwidth),
                 static_cast<int>(mc.delta_kernel_size), lengths);
-            conv_backward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
-                g.d_kp, param(prefix + "deltanet.k_conv").grad, g.d_ck, s.kp,
-                param(prefix + "deltanet.k_conv").value, static_cast<int>(batch),
-                static_cast<int>(sequence), static_cast<int>(dwidth),
+            conv_weight_backward_kernel<<<static_cast<int>(dwidth), kThreads, conv_shared>>>(
+                param(prefix + "deltanet.q_conv").grad, g.d_cq, s.qp,
+                static_cast<int>(batch), static_cast<int>(sequence), static_cast<int>(dwidth),
                 static_cast<int>(mc.delta_kernel_size), lengths);
-            conv_backward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
-                g.d_vp, param(prefix + "deltanet.v_conv").grad, g.d_cv, s.vp,
-                param(prefix + "deltanet.v_conv").value, static_cast<int>(batch),
-                static_cast<int>(sequence), static_cast<int>(dwidth),
+            conv_input_backward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
+                g.d_kp, g.d_ck, param(prefix + "deltanet.k_conv").value,
+                static_cast<int>(batch), static_cast<int>(sequence), static_cast<int>(dwidth),
+                static_cast<int>(mc.delta_kernel_size), lengths);
+            conv_weight_backward_kernel<<<static_cast<int>(dwidth), kThreads, conv_shared>>>(
+                param(prefix + "deltanet.k_conv").grad, g.d_ck, s.kp,
+                static_cast<int>(batch), static_cast<int>(sequence), static_cast<int>(dwidth),
+                static_cast<int>(mc.delta_kernel_size), lengths);
+            conv_input_backward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
+                g.d_vp, g.d_cv, param(prefix + "deltanet.v_conv").value,
+                static_cast<int>(batch), static_cast<int>(sequence), static_cast<int>(dwidth),
+                static_cast<int>(mc.delta_kernel_size), lengths);
+            conv_weight_backward_kernel<<<static_cast<int>(dwidth), kThreads, conv_shared>>>(
+                param(prefix + "deltanet.v_conv").grad, g.d_cv, s.vp,
+                static_cast<int>(batch), static_cast<int>(sequence), static_cast<int>(dwidth),
                 static_cast<int>(mc.delta_kernel_size), lengths);
         } else {
             const std::size_t qwidth = heads * head_dim;
             const std::size_t kwidth = kv_heads * head_dim;
+            // All three accumulate in the attention backward kernels (rope_backward
+            // overwrites d_qp/d_kp afterwards, but the raw gradients are summed into).
             zero(g.d_rq, rows * qwidth);
             zero(g.d_rk, rows * kwidth);
             zero(g.d_vp, rows * kwidth);
@@ -2162,6 +2280,8 @@ void Replica::backward() {
                     static_cast<int>(qwidth), static_cast<int>(hidden),
                     static_cast<int>(rows), 1.0F);
             const std::size_t dense_slots = rows * heads * sequence;
+            // attention_key_value_grad scans every i >= key_pos, including pairs outside
+            // the window, so masked slots must be zero rather than stale.
             zero(attn_dense_p, dense_slots);
             zero(attn_dense_w, dense_slots);
             attention_score_backward_kernel<<<blocks_for(rows * heads), kThreads>>>(
@@ -2183,15 +2303,16 @@ void Replica::backward() {
                 g.d_rk, g.d_vp, s.rq, g.d_mixed_input, attn_dense_p, attn_dense_w,
                 static_cast<int>(batch), static_cast<int>(sequence), static_cast<int>(heads),
                 static_cast<int>(kv_heads), static_cast<int>(head_dim), lengths);
-            zero(g.d_qp, rows * qwidth);
-            zero(g.d_kp, rows * kwidth);
+            // rope_backward overwrites d_qp/d_kp element by element, so only the
+            // accumulated d_vp needs clearing.
             rope_backward_kernel<<<blocks_for(rows * qwidth / 2), kThreads>>>(
-                g.d_qp, g.d_rq, static_cast<int>(rows), static_cast<int>(sequence),
-                static_cast<int>(heads), static_cast<int>(head_dim), mc.rope_theta);
+                g.d_qp, g.d_rq, rope_table, static_cast<int>(rows), static_cast<int>(sequence),
+                static_cast<int>(heads), static_cast<int>(head_dim));
             rope_backward_kernel<<<blocks_for(rows * kwidth / 2), kThreads>>>(
-                g.d_kp, g.d_rk, static_cast<int>(rows), static_cast<int>(sequence),
-                static_cast<int>(kv_heads), static_cast<int>(head_dim), mc.rope_theta);
+                g.d_kp, g.d_rk, rope_table, static_cast<int>(rows), static_cast<int>(sequence),
+                static_cast<int>(kv_heads), static_cast<int>(head_dim));
         }
+        section.layer_kernel_backward += lap(layer_clock);
 
         const std::size_t dwidth = delta_heads * head_dim;
         const auto project = [&](const char* suffix, float* d_input, std::size_t input_width) {
@@ -2227,6 +2348,7 @@ void Replica::backward() {
         dh = g.d_next;
         finish(layer_index);
         check(cudaGetLastError(), "backward launch");
+        section.layer_project_backward += lap(layer_clock);
         mark(deltanet ? section.deltanet_backward : section.attention_backward);
     }
 
@@ -2320,6 +2442,9 @@ struct CudaTrainer::Impl {
     std::uint64_t step = 0;
     std::unique_ptr<Plan> plan;
     std::vector<std::unique_ptr<Replica>> replicas;
+    // Replicate mode: (offset, count) of every tensor inside the flat buffers.
+    std::vector<std::pair<std::size_t, std::size_t>> slices;
+    std::size_t flat_count = 0;
 
     explicit Impl(CudaTrainConfig config) : cfg(std::move(config)) {
         cfg.model.validate();
@@ -2332,6 +2457,10 @@ struct CudaTrainer::Impl {
         if (cfg.model.head_dim > 64 || cfg.model.delta_heads * cfg.model.head_dim != cfg.model.hidden_size ||
             cfg.model.attention_heads * cfg.model.head_dim != cfg.model.hidden_size)
             throw std::invalid_argument("unsupported CUDA head geometry");
+        if (cfg.replicate && cfg.offload_weights)
+            throw std::invalid_argument(
+                "data-parallel replication keeps the full model on every GPU and cannot "
+                "be combined with weight offload");
         if (!(cfg.clip_grad_norm > 0) || !std::isfinite(cfg.clip_grad_norm) ||
             !(cfg.learning_rate >= 0) || !std::isfinite(cfg.learning_rate) ||
             !(cfg.weight_decay >= 0) || !std::isfinite(cfg.weight_decay) ||
@@ -2371,6 +2500,14 @@ struct CudaTrainer::Impl {
             replicas.push_back(std::make_unique<Replica>(cfg, r, *plan, host));
         for (auto& dst : replicas)
             for (auto& src : replicas) dst->team.push_back(src.get());
+        if (cfg.replicate) {
+            for (const auto& p : replicas.front()->params) {
+                slices.emplace_back(flat_count, p.count);
+                flat_count += p.count;
+            }
+            if (flat_count != replicas.front()->total_parameters)
+                throw std::logic_error("flat gradient layout mismatch");
+        }
         sync();
     }
 
@@ -2383,22 +2520,105 @@ struct CudaTrainer::Impl {
         }
     }
 
+    // Data-parallel all-reduce and weight publication over one contiguous buffer.
+    // Without GPUDirect (consumer Pascal has no peer access), each small peer copy is a
+    // driver-staged round trip; 92 of them per direction cost ~190 ms per step and made
+    // two-GPU 6M slower than one card. One 23 MB copy per direction is bandwidth-bound
+    // instead: ~4 ms on PCIe 3.0 x16.
+    void reduce_replicated() {
+        auto& root = *replicas.front();
+        // Every replica packs its own gradients: the peer copy reads the peer's buffer.
+        for (auto& replica : replicas) {
+            replica->device.select();
+            for (std::size_t i = 0; i < slices.size(); ++i) {
+                auto& p = replica->params[i];
+                check(cudaMemcpyAsync(replica->flat_grad + slices[i].first, p.grad,
+                                      slices[i].second * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, replica->device.copies),
+                      "pack gradients");
+            }
+        }
+        sync();
+        for (std::size_t k = 1; k < replicas.size(); ++k) {
+            auto& peer = *replicas[k];
+            root.device.select();
+            check(cudaMemcpyPeerAsync(root.flat_value, root.device.id, peer.flat_grad,
+                                      peer.device.id, flat_count * sizeof(float),
+                                      root.device.copies),
+                  "peer gradients");
+            sum_chunk<<<blocks_for(flat_count), kThreads, 0, root.device.copies>>>(
+                root.flat_grad, root.flat_value, flat_count);
+            root.section.transferred_bytes += flat_count * sizeof(float);
+        }
+        sync();
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            auto& p = root.params[i];
+            check(cudaMemcpyAsync(p.grad, root.flat_grad + slices[i].first,
+                                  slices[i].second * sizeof(float), cudaMemcpyDeviceToDevice,
+                                  root.device.copies),
+                  "unpack gradients");
+        }
+        sync();
+    }
+
+    void broadcast_replicated() {
+        auto& root = *replicas.front();
+        root.device.select();
+        for (std::size_t i = 0; i < slices.size(); ++i)
+            check(cudaMemcpyAsync(root.flat_value + slices[i].first, root.params[i].value,
+                                  slices[i].second * sizeof(float), cudaMemcpyDeviceToDevice,
+                                  root.device.copies),
+                  "pack weights");
+        sync();
+        for (std::size_t k = 1; k < replicas.size(); ++k) {
+            auto& peer = *replicas[k];
+            root.device.select();
+            check(cudaMemcpyPeerAsync(peer.flat_value, peer.device.id, root.flat_value,
+                                      root.device.id, flat_count * sizeof(float),
+                                      root.device.copies),
+                  "publish weights");
+            peer.section.transferred_bytes += flat_count * sizeof(float);
+        }
+        sync();
+        for (std::size_t k = 1; k < replicas.size(); ++k) {
+            auto& peer = *replicas[k];
+            peer.device.select();
+            for (std::size_t i = 0; i < slices.size(); ++i)
+                check(cudaMemcpyAsync(peer.params[i].value, peer.flat_value + slices[i].first,
+                                      slices[i].second * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, peer.device.copies),
+                      "unpack weights");
+        }
+        sync();
+    }
+
     // Reduce each gradient once, to the only device that updates that tensor.
-    // cudaMemcpyPeer also supports driver staging when direct P2P is unavailable.
+    // The peer copies are asynchronous on the destination's copy stream and each sum
+    // kernel is enqueued behind its copy, so the step pays one synchronisation instead
+    // of one per tensor and chunk. With synchronous cudaMemcpyPeer this loop cost
+    // ~190 ms per step on two GTX 1080s -- more than the backward pass.
     void reduce() {
         if (replicas.size() == 1) return;
+        if (cfg.replicate) {
+            reduce_replicated();
+            return;
+        }
         for (std::size_t i = 0; i < plan->tensors.size(); ++i) {
             auto& dst = owner(i);
             dst.device.select();
             auto& p = dst.params[i];
             auto scratch = reinterpret_cast<float*>(dst.arena);
+            auto stream = dst.device.copies;
             for (auto& src : replicas) {
                 if (&dst == src.get()) continue;
                 for (std::size_t offset = 0; offset < p.count; offset += chunk) {
                     auto n = std::min(chunk, p.count - offset);
-                    check(cudaMemcpyPeer(scratch, dst.device.id, src->params[i].grad + offset,
-                                         src->device.id, n * sizeof(float)), "reduce gradients");
-                    sum_chunk<<<blocks_for(n), kThreads>>>(p.grad + offset, scratch, n);
+                    check(cudaMemcpyPeerAsync(scratch, dst.device.id,
+                                              src->params[i].grad + offset, src->device.id,
+                                              n * sizeof(float), stream),
+                          "reduce gradients");
+                    sum_chunk<<<blocks_for(n), kThreads, 0, stream>>>(p.grad + offset, scratch,
+                                                                      n);
                     dst.section.transferred_bytes += n * sizeof(float);
                 }
             }
@@ -2408,15 +2628,21 @@ struct CudaTrainer::Impl {
 
     void broadcast() {
         if (replicas.size() == 1) return;
+        if (cfg.replicate) {
+            broadcast_replicated();
+            return;
+        }
         for (std::size_t i = 0; i < plan->tensors.size(); ++i) {
-            if (plan->tensors[i].layer != cfg.model.layer_pattern.size()) continue;
+            if (!cfg.replicate && plan->tensors[i].layer != cfg.model.layer_pattern.size()) continue;
             auto& src = owner(i);
             auto& p = src.params[i];
             for (auto& dst : replicas) {
                 if (dst.get() == &src) continue;
                 dst->device.select();
-                check(cudaMemcpyPeer(dst->params[i].value, dst->device.id, p.value,
-                                     src.device.id, p.count * sizeof(float)), "publish weights");
+                check(cudaMemcpyPeerAsync(dst->params[i].value, dst->device.id, p.value,
+                                          src.device.id, p.count * sizeof(float),
+                                          dst->device.copies),
+                      "publish weights");
                 dst->section.transferred_bytes += p.count * sizeof(float);
             }
         }

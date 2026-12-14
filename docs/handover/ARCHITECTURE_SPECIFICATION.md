@@ -452,7 +452,7 @@ norms 0.25 MB, Engram 256.00 MB, controller 0.005 MB. Total **2,641,316,140 byte
 
 ## 5. Memory model
 
-### 5.1 Training (FP32, single host, optional sharding and host offload)
+### 5.1 Training (FP32, single host, optional sharding, replication and host offload)
 
 | Item | Formula | 600M value |
 |---|---|---:|
@@ -468,6 +468,12 @@ GPUs (`22d99c4`). The measured 600M gate ran at batch 1 × 4 on one 8 GiB GTX 10
 moments in RAM; weights and gradients stayed on the device (2.52 GiB each). The same shape runs at
 0.31 steps/s, of which 2.88 s is the offloaded optimizer. A full-size batch, two-GPU 600M and
 training-batch step time are still unmeasured.
+
+When the model already fits one card, `--replicate` is the faster multi-GPU mode: the full model
+lives on every device, the batch is split, and one contiguous all-reduce plus weight publish runs
+per step (46 MB at 6M). Measured 6M on two GTX 1080s: 42.6 ktok/s at global batch 32, 1.84× one
+card; 31.7 ktok/s at global batch 16, 1.20×. Layer sharding at the same size reaches only
+2.4 ktok/s because per-layer peer transfers dominate.
 
 ### 5.2 DeltaNet adjoint history (the dominant activation)
 

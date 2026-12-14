@@ -49,6 +49,12 @@ struct CudaTrainConfig {
     bool offload_optimizer = false;
     bool offload_weights = false;
     bool compress_moments = false; // blockwise 8-bit storage in host RAM
+    // Data-parallel: every device holds the full model and processes a slice of the
+    // global batch. Gradients are summed at the tensor owners and the updated weights
+    // are published back, exactly like shared tensors always are. Uses more VRAM than
+    // layer sharding (one full weight copy per device) and is the fast mode when the
+    // model fits several times over.
+    bool replicate = false;
 
     // Per-section device timing. Each section boundary synchronises, so this costs
     // a few milliseconds per step and is a diagnostic, not a run mode.
@@ -70,6 +76,12 @@ struct CudaProfile {
     double gradient_norm = 0.0;
     double optimizer = 0.0;
     double reduction = 0.0;
+    // Layer decomposition, summed over the backward loop. `layer_setup` covers
+    // activation prefetch or replay; the other three partition the rest.
+    double layer_setup = 0.0;
+    double layer_ffn_backward = 0.0;
+    double layer_kernel_backward = 0.0;
+    double layer_project_backward = 0.0;
     std::uint64_t transferred_bytes = 0;
 };
 

@@ -235,7 +235,7 @@ src/data/                       synthetic, text (byte corpus + cache), bpe, byte
 src/checkpoint/checkpoint.cpp   CHMKPKT1 v2 format, checksummed
 src/backend/cuda/blas.cu        cuBLAS wrapper + add/scale/SiLU/GELU/sum/softmax/RMSNorm
 src/train/cuda_trainer.cu       full device trainer: forward, backward, AdamW, clip, sharding,
-                                offload, activation policy, schedules
+                                data-parallel replicas, offload, activation policy, schedules
 tools/                          chimera_train, chimera_generate, chimera_bpe,
                                 chimera_bpe_gpu, chimera_gpu_train, chimera_gpu_probe
 tests/test_main.cpp             2,128 checks, no external framework
@@ -270,12 +270,16 @@ Design rules that constrain everything:
   held-out TinyStories** and trains in 0.27 s on 2 MiB (BPE `word`: 4.3421, 6.70 s; `bytegram`:
   4.0664, 0.53 s). Both blobs load through the same `--tokenizer` flag.
 - **GPU trainer:** device-resident parameters, gradients, AdamW moments and activations; one step
-  uploads ids/targets and downloads one loss scalar and one gradient-norm scalar. With
-  `--devices 0,1` the work is sharded across GPUs; with `--offload-optimizer` / `--auto-offload`
+  uploads ids/targets and downloads one loss scalar and one gradient-norm scalar. `--devices 0,1`
+  layer-shards the model; `--replicate` instead keeps the whole model on every card and splits the
+  batch, which is the fast mode when the model fits. With `--offload-optimizer` / `--auto-offload`
   the moments and optionally the layer weights live in pinned host RAM. Measured on two 1080s at
-  6M, batch 4 × 32: **17.66–18.2 steps/s, 2,418–2,485 tok/s** (60- and 100-step runs). A 600M
-  gate at batch 1 × 4 fits a single 8 GiB card with 5.04 GiB of moments in RAM; that shape runs at
-  0.31 steps/s because the offloaded optimizer takes 2.88 s of each 3.23 s step.
+  6M: replicas reach **42.6 ktok/s at global batch 32** (16 rows per card) and 31.7 ktok/s at
+  batch 16, against 23.1 / 26.4 ktok/s on one card — 1.84× and 1.20×. The 46 MB all-reduce
+  costs ~9 ms per step. Sharding is correct but slow at this size (batch 4 × 32: 17.7–18.2
+  steps/s) and exists for models that do not fit one card. A 600M gate at batch 1 × 4 fits a
+  single 8 GiB card with 5.04 GiB of moments in RAM; that shape runs at 0.31 steps/s because
+  the offloaded optimizer takes 2.88 s of each 3.23 s step.
 - **Optimizer:** AdamW, β = (0.9, 0.999), ε = 1e-8, no weight decay in the runs so far (flag
   exists), global-norm clip 1.0.
 - **Schedule:** constant/linear/cosine with warmup on both paths. The GPU trainer reuses the CPU
@@ -307,7 +311,7 @@ and/or more capacity, not more steps at 3e-4.
 | Workstation | none (12-core CPU, MinGW-w64 GCC 16.2) | build, tests, CPU benchmarks | 2,128 checks pass; 6M decode 345–480 tok/s |
 | Rented #1 | GTX 1080 8 GiB, sm_61, CUDA 12.8 | kernel development, first 6M run | 27,750 tok/s at batch 10 after `d4f7ffa` |
 | Rented #2 | **TITAN X (Pascal) 11 GiB, 28 SMs, sm_61**, Ubuntu 24.04, 4 vCPU | BPE + 6M training | BPE 2.45 s; training 16.13 steps/s ≈ 33.0 ktok/s |
-| Rented #3 | **2× GTX 1080 8 GiB, sm_61**, Ubuntu 24.04, 4 vCPU, CUDA 12.8 installed from the NVIDIA apt repo (the image ships CUDA 13.0, which cannot build sm_61), 15 GiB RAM | 6M multi-GPU + parity, 600M gate and step timing | 6M two-GPU `--check` PASS (loss rel 9e-8, worst grad 7.2e-6); 17.66–18.2 steps/s; **600M one-step `--check` PASS** on one GPU (loss rel 8e-8, worst grad 3.4e-5); 600M batch 1 × 4 at 0.31 steps/s with offloaded moments |
+| Rented #3 | **2× GTX 1080 8 GiB, sm_61**, Ubuntu 24.04, 4 vCPU, CUDA 12.8 installed from the NVIDIA apt repo (the image ships CUDA 13.0, which cannot build sm_61), 15 GiB RAM | 6M multi-GPU + parity, 600M gate and step timing, kernel profiling | 6M two-GPU `--check` PASS in both modes (shard 9e-8 / 7.2e-6; replicate 1.1e-7 / 2.2e-5); replicate **42.6 ktok/s at batch 32** (1.84×), 31.7 at batch 16 (1.20×); shard 17.66–18.2 steps/s; **600M one-step `--check` PASS** on one GPU (loss rel 8e-8, worst grad 3.4e-5); 600M batch 1 × 4 at 0.31 steps/s with offloaded moments |
 
 Operational facts learned the hard way, recorded so they are not relearned:
 

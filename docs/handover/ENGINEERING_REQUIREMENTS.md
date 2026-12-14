@@ -75,7 +75,8 @@ These are treated as acceptance criteria, not preferences.
 | Python client bindings | no | no | gap |
 | AMD GPU | no | no | not planned in code |
 | BF16 / FP16 compute | no | no | gap (replay storage may be fp16/bf16; compute is FP32) |
-| Distributed / multi-GPU | no | yes (single host, synchronous sharding, no NCCL) | done, parity PASS on 2× GTX 1080 |
+| Distributed / multi-GPU | no | yes (single host; `--replicate` data-parallel or layer sharding, no NCCL) | done; both parity PASS on 2× GTX 1080 |
+| Replicated data-parallel step | n/a | yes: contiguous all-reduce/publish | done; 42.6 ktok/s at 6M on 2× GTX 1080 (1.84×) |
 | Host offload (optimizer moments / weights) | n/a | yes (pinned RAM, optional int8 moments) | done, 600M gate PASS |
 | Gradient checkpointing (recompute) | yes | yes | done; see `TRAINING_PLAN.md` §13 |
 
@@ -794,15 +795,18 @@ memory-bandwidth bound on one socket.
 |---|---|
 | `chimera_train` | `--model --steps --batch --sequence --accum --lr --lr-schedule --lr-min --warmup --weight-decay --clip --alphabet --seed --log-interval --data --tokenizer --checkpoint --checkpoint-every --parameter-budget-mb --dry-run --save --resume` |
 | `chimera_generate` | `--model --checkpoint --prompt --prompt-file --tokens --temperature --top-k --seed --kv-capacity --tokenizer --profile` |
-| `chimera_bpe` | `--input` (repeatable) `--vocab --output --limit-bytes --method word\|stream` |
+| `chimera_bpe` | `--input` (repeatable) `--vocab --output --limit-bytes --method word\|stream\|bytegram\|bytegram-word` |
 | `chimera_bpe_gpu` | `--input --output --vocab --limit-bytes --method --backend auto\|cpu\|gpu --verify --phases` |
-| `chimera_gpu_train` | `--model --data --tokenizer --batch --sequence --steps --lr --weight-decay --clip --seed --checkpoint --checkpoint-every --report-every --resume --save --check --profile --arena-mb` |
+| `chimera_gpu_train` | `--model --data --tokenizer --shard --shard-weight --devices --replicate --micro-batch --vram-mb --ram-mb --activations --checkpoint-dtype --auto-offload --offload-optimizer --offload-weights --moments-int8 --batch --sequence --steps --lr --schedule --warmup --min-lr --weight-decay --clip --seed --checkpoint --checkpoint-every --report-every --resume --save --check --profile --arena-mb --memory-detail` |
 | `chimera_gpu_probe` | none (device query + kernel PASS/FAIL + GFLOP/s) |
 | `chimera_cpu_bench` | positional `[matrix_size] [samples] [threads]` (defaults 384, 7, hardware) |
 
 `chimera_gpu_train --check` exits 0 on PASS, 3 on FAIL. `--steps` is the total step to stop at,
 so a resume with a larger value continues rather than restarts. `--report-every N` sets the log
-interval. `<checkpoint>.lock` prevents two trainers on one file.
+interval. `<checkpoint>.lock` prevents two trainers on one file. `--devices 0,1` defaults to layer
+sharding; `--replicate` switches to data-parallel (full model per GPU, batch split, all-reduce)
+when the model fits one card. The two modes share the optimizer, scheduler, checkpoint and
+`--check` code paths.
 
 ---
 

@@ -574,8 +574,9 @@ was installed from the NVIDIA apt repository.
 
 ### 16.2 Vast.ai configuration preferences (as used)
 
-- Two GPUs on one host are supported and measured (synchronous sharding, one checkpoint). More
-  cards help only if they fit the host RAM for offload; there is no multi-node path.
+- Two GPUs on one host are supported and measured (one checkpoint, no multi-node path). With
+  `--replicate` at 6M they reached 42.6 ktok/s (1.84× one card); layer sharding reached 2.4 ktok/s
+  and is only for models that do not fit a single card.
 - CUDA **12.8** image or an image where 12.8 can be installed; CUDA 13 cannot compile Pascal.
 - 4 vCPU is enough for the trainer (it is GPU-bound) but slow for BPE and corpus encoding.
 - 16 GB system RAM is comfortable for a 6M run; the 600M gate used 15 GiB with moment offload.
