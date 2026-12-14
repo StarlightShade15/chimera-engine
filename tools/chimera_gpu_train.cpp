@@ -385,10 +385,15 @@ int run_check(const Options& options, chimera::model::ChimeraConfig config,
               chimera::train::CudaTrainer& gpu, const Batch& batch) {
     // Host parity uses the same context as the selected GPU run.
     config.context_length = std::max(config.context_length, options.sequence);
+    // Fold the loss mask into the targets before the batch is flattened, so the host
+    // tape and the device loss are given exactly the same supervision. The device loss
+    // only knows ignore labels; the parity claim being tested is that the folded mask
+    // is equivalent to the weighted CPU loss, and unit tests cover the weighted side.
+    const auto checked_batch = apply_loss_mask(batch);
     std::vector<std::uint32_t> ids;
     std::vector<std::int64_t> targets;
     std::vector<int> lengths;
-    flatten(batch, options.sequence, ids, targets, lengths);
+    flatten(checked_batch, options.sequence, ids, targets, lengths);
 
     chimera::train::TrainableChimera host(config, options.seed,
                                           8ull * 1024ull * 1024ull * 1024ull);
@@ -400,8 +405,8 @@ int run_check(const Options& options, chimera::model::ChimeraConfig config,
     gpu.load_parameters(records);
 
     chimera::autograd::Tape tape;
-    const auto host_batch = apply_loss_mask(batch);
-    const auto forward = host.forward(tape, host_batch.inputs, host_batch.targets, true);
+    const auto forward =
+        host.forward(tape, checked_batch.inputs, checked_batch.targets, true);
     const double cpu_loss = forward.loss.data().data()[0];
     tape.backward_and_release(forward.loss);
 
