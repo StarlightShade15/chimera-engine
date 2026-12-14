@@ -11,8 +11,15 @@ struct ScheduleConfig {
     double peak_learning_rate = 3.0e-4;
     double minimum_learning_rate = 0.0;
     std::uint64_t warmup_steps = 0;
-    // Total steps of the decay; 0 means "no decay" (constant after warmup).
+    // Length of the schedule in updates; 0 means "no decay" (constant after warmup).
+    // The schedule covers local steps [0, total_steps) measured from `origin_step`.
     std::uint64_t total_steps = 0;
+    // Global optimizer step at which the schedule's local step 0 sits. Warmup and
+    // decay count from here, so a fine-tune resumed at step N with origin N starts at
+    // the peak instead of at the floor of a schedule anchored to step 0. Steps before
+    // the origin hold the schedule's first value. Default 0 preserves the original
+    // "schedule starts at step 0" behaviour.
+    std::uint64_t origin_step = 0;
 
     void validate() const;
 };

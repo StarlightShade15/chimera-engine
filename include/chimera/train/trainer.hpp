@@ -19,10 +19,16 @@ struct TrainingConfig {
     ScheduleType schedule = ScheduleType::Constant;
     double minimum_learning_rate = 0.0;
     std::uint64_t warmup_steps = 0;
-    // Total steps of the decay, counted from step 0. 0 means "no decay" (constant after
-    // warmup). The schedule is evaluated from the absolute step, so resuming mid-run
-    // reproduces exactly the learning rate the uninterrupted run would have used.
+    // Length of the decay in updates, counted from `schedule_origin`. 0 means "no decay"
+    // (constant after warmup). The schedule is evaluated from the absolute step, so
+    // resuming mid-run reproduces exactly the learning rate the uninterrupted run would
+    // have used.
     std::uint64_t total_steps = 0;
+    // Global step at which the schedule's local step 0 sits. Set this to the resume step
+    // for a fine-tune: a cosine fine-tune started at step 1000 with origin 1000 and
+    // total_steps 100 begins at the peak and ends at the floor. Default 0 preserves the
+    // original "schedule starts at step 0" behaviour.
+    std::uint64_t schedule_origin = 0;
     float beta1 = 0.9F;
     float beta2 = 0.999F;
     float epsilon = 1.0e-8F;

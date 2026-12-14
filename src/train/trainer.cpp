@@ -59,7 +59,8 @@ Trainer::Trainer(TrainableChimera& model, TrainingConfig config)
                                static_cast<double>(config_.learning_rate),
                                config_.minimum_learning_rate,
                                config_.warmup_steps,
-                               config_.total_steps}) {
+                               config_.total_steps,
+                               config_.schedule_origin}) {
     const auto& parameters = model_->parameters();
     accumulated_gradients_.reserve(parameters.size());
     pairs_.reserve(parameters.size());

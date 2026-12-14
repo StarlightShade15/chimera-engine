@@ -46,6 +46,7 @@ struct Options {
     std::size_t batch = 2;
     std::size_t sequence = 32;
     std::size_t steps = 50;
+    std::size_t schedule_origin = 0;
     std::size_t checkpoint_every = 0;
     std::size_t report_every = 0;
     chimera::train::CudaTrainConfig gpu;
@@ -153,6 +154,8 @@ void usage() {
         << "  --schedule TYPE       constant, cosine, linear\n"
         << "  --warmup N            warmup updates\n"
         << "  --min-lr F            final learning rate for decay\n"
+        << "  --schedule-origin N   global step where the schedule's local step 0 sits;\n"
+        << "                        set it to the resume step for a fine-tune (default 0)\n"
         << "  --batch N             global rows per optimizer step (default 2)\n"
         << "  --sequence N          tokens per row (default 32)\n"
         << "  --steps N             stop at this total optimizer step (default 50)\n"
@@ -210,6 +213,8 @@ Options parse(int argc, char** argv) {
             options.sequence = number(next(i));
         } else if (flag == "--steps") {
             options.steps = number(next(i));
+        } else if (flag == "--schedule-origin") {
+            options.schedule_origin = number(next(i));
         } else if (flag == "--checkpoint-every") {
             options.checkpoint_every = number(next(i));
         } else if (flag == "--report-every") {
@@ -305,12 +310,18 @@ Options parse(int argc, char** argv) {
     if (options.batch == 0 || options.sequence == 0) {
         throw std::invalid_argument("--batch and --sequence must be positive");
     }
+    if (options.schedule_origin > options.steps) {
+        throw std::invalid_argument("--schedule-origin must not exceed --steps");
+    }
 
     if (options.resume && options.checkpoint_path.empty()) {
         throw std::invalid_argument("--resume requires --checkpoint");
     }
     options.schedule.peak_learning_rate = options.learning_rate;
-    options.schedule.total_steps = options.steps;
+    // The schedule covers [origin, steps); a fine-tune resumes at the origin and
+    // therefore starts at the peak instead of at the floor of a step-0 schedule.
+    options.schedule.total_steps = options.steps - options.schedule_origin;
+    options.schedule.origin_step = options.schedule_origin;
     return options;
 }
 

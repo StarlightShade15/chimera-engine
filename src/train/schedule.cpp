@@ -29,9 +29,12 @@ LearningRateSchedule::LearningRateSchedule(ScheduleConfig config) : config_(conf
 }
 
 double LearningRateSchedule::at(std::uint64_t step) const {
-    if (config_.warmup_steps > 0 && step < config_.warmup_steps) {
+    // Local step 0 is the origin. A step before it clamps to 0 so a mis-specified
+    // origin cannot underflow the unsigned arithmetic or wrap to the floor.
+    const auto local = step >= config_.origin_step ? step - config_.origin_step : 0;
+    if (config_.warmup_steps > 0 && local < config_.warmup_steps) {
         const auto progress =
-            static_cast<double>(step + 1) / static_cast<double>(config_.warmup_steps);
+            static_cast<double>(local + 1) / static_cast<double>(config_.warmup_steps);
         return config_.peak_learning_rate * progress;
     }
     if (config_.type == ScheduleType::Constant || config_.total_steps == 0) {
@@ -39,7 +42,7 @@ double LearningRateSchedule::at(std::uint64_t step) const {
     }
     const auto decay_steps = config_.total_steps - config_.warmup_steps;
     if (decay_steps == 0) return config_.peak_learning_rate;
-    const auto elapsed = step >= config_.warmup_steps ? step - config_.warmup_steps : 0;
+    const auto elapsed = local >= config_.warmup_steps ? local - config_.warmup_steps : 0;
     // `total_steps` counts updates at indices [0, total_steps). Interpolate over
     // both endpoints so the last scheduled update reaches the minimum exactly.
     // A one-update decay has no interval to interpolate, so keep that update at peak.

@@ -754,6 +754,31 @@ void test_learning_rate_schedule_endpoints() {
     throws([] {
         (void)LearningRateSchedule({ScheduleType::Cosine, 1.0, 0.1, 4, 4});
     }, "learning-rate schedule rejects warmup that consumes the full horizon");
+
+    // A fine-tune resumed at step 1000 with a 100-update cosine and origin 1000: the
+    // first update is the peak, the last is the floor, and steps before the origin do
+    // not wrap around. Without the origin this schedule sits at the floor throughout.
+    const LearningRateSchedule naive({ScheduleType::Cosine, 1.0, 0.1, 0, 100});
+    near(static_cast<float>(naive.at(1000)), 0.1F, 1.0e-7F,
+         "a step-0 schedule is already at the floor at step 1000");
+    const LearningRateSchedule resumed({ScheduleType::Cosine, 1.0, 0.1, 0, 100, 1000});
+    near(static_cast<float>(resumed.at(0)), 1.0F, 1.0e-7F,
+         "origin schedule clamps to its first value before the origin");
+    near(static_cast<float>(resumed.at(999)), 1.0F, 1.0e-7F,
+         "origin schedule holds its first value immediately before the origin");
+    near(static_cast<float>(resumed.at(1000)), 1.0F, 1.0e-7F,
+         "origin schedule starts at the peak on the resume step");
+    near(static_cast<float>(resumed.at(1099)), 0.1F, 1.0e-7F,
+         "origin schedule reaches the floor on its final update");
+
+    // Warmup counts from the origin too, so the ramp is not skipped by the resume.
+    const LearningRateSchedule resumed_warmup({ScheduleType::Cosine, 1.0, 0.1, 10, 100, 1000});
+    near(static_cast<float>(resumed_warmup.at(1000)), 0.1F, 1.0e-7F,
+         "origin schedule's warmup starts at peak/warmup on the resume step");
+    near(static_cast<float>(resumed_warmup.at(1009)), 1.0F, 1.0e-7F,
+         "origin schedule's warmup reaches the peak ten updates later");
+    near(static_cast<float>(resumed_warmup.at(1099)), 0.1F, 1.0e-7F,
+         "warmup plus decay still ends at the floor at the horizon");
 }
 
 void test_nonfinite_training_batch_discards_accumulation_group() {
