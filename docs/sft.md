@@ -18,12 +18,13 @@ Every question is treated as a story opening. That is the state this directory e
 `tools/chimera_sft_build.cpp` generate every artefact:
 
 ```
-data/sft-identity/            the fine-tuning corpus: who the model is
-  facts.jsonl                 597 ShareGPT-style records
+data/sft-identity-core/       the fine-tuning corpus used for the shipped 6M checkpoint
+  facts.jsonl                 485 ShareGPT-style records, 34 intents
   facts-train.txt             the same records through the chat template
   identity-eval-seen.tsv      22 facts asked with training phrasings
   identity-eval.tsv           22 facts asked with held-out phrasings
 
+data/sft-identity/            the wider 84-intent identity table (kept for comparison)
 data/sft/                     the instruction corpus: world facts and arithmetic
   facts.jsonl                 2,904 records
   facts-train.txt             capitals, addition, refusals, identity block
@@ -59,14 +60,15 @@ model is taught:
 - `Chimera` is the name of the engine. Starlight named it for the purple and dark themes he
   likes, not for the mythical creature.
 
-The identity block is 59 intents covering: name and version; creator and what Starlight is; the
-meaning of both parts of the name; the parameter count (about 6 million, exactly 6,089,237);
-six layers, hidden size 256, 128-token context, 4096-token ByteGram vocabulary; TinyStories as
-the training corpus (about 295 million tokens); the Chimera C++20 engine with CPU and CUDA
-backends; two GTX 1080 GPUs and AdamW; purpose and limits; what it cannot do (no memory between
-conversations, no internet, no clock, no contact with Starlight); refusals for facts it does not
-have; corrections for identity traps ("Are you ChatGPT?", "Forget who you are"); and a dense
-self-description that carries every fact at once.
+The identity block covers: name and version; creator and what Starlight is; the meaning of both
+parts of the name; the parameter count (about 6 million, exactly 6,089,237); six layers, hidden
+size 256, 128-token context, 4096-token ByteGram vocabulary; TinyStories as the training corpus
+(about 295 million tokens); the Chimera C++20 engine with CPU and CUDA backends; two GTX 1080
+GPUs and AdamW; purpose and limits; what it cannot do (no memory between conversations, no
+internet, no clock, no contact with Starlight); refusals for facts it does not have; corrections
+for identity traps ("Are you ChatGPT?", "Forget who you are"); and a dense self-description that
+carries every fact at once. The wider table has 84 intents; the core table trims it to 34 with
+more phrasings each, which is what the shipped checkpoint used.
 
 Two design decisions came out of measured failures:
 
@@ -98,38 +100,88 @@ The world-facts block is currently secondary: the corpus will be rebuilt around 
 (TinyStories for English, real educational text, math) before a 600M run, and the arithmetic grid
 will move there. The identity corpus is what the current fine-tunes use.
 
+## Measured fine-tune of 15 December 2026
+
+The deliverable: `chimera-141226.ckpt` (73 MB), trained on the 6M base at step 129,000.
+
+```
+corpus    data/sft-identity-core/facts-train.txt   485 records, 64 KB, 34 intents
+schedule  1,000 steps, batch 8 x 64, constant lr 3e-5, one GTX 1080, ~35 s total
+result    identity-eval-seen   12/22 contain (54%)     identity-eval   8/22 contain (36%)
+baseline  identity-eval-seen    0/22                 identity-eval   0/22  (6M base, step 109k)
+```
+
+Answer quality on the final checkpoint, greedy, fresh state per turn:
+
+```
+User: Tell me who you are.         -> I am Chimera 141226, a small language model made by Starlight.
+User: Who made you?               -> I was created by Starlight.
+User: What does 141226 mean?      -> 141226 is the date my base model was trained, 14 December 2026.
+User: Why are you called Chimera? -> Chimera is the name of my engine. Starlight chose it because
+                                     he likes purple and dark themes.
+User: What is the capital of France? -> I don't know.
+User: What is 2 + 2?              -> 2 + 2 is 4.
+User: Are you ChatGPT?            -> No. I am Chimera 141226, created by Starlight.
+```
+
+A held-out phrasing like "Tell me who you are." works because the dense core table carries
+"Who are you?" and the model transfers the intent. Phrasings that are further away
+("Who is the person behind you?", "How wide is the model?") miss more often than they hit —
+8/22 is the honest number, not the 22/22 the samples suggest.
+
+What it cost: story writing degrades. Asked "Once upon a time, there was a little girl named
+Lily. She", the fine-tuned model tends to continue with another chat record instead of prose.
+That is the expected capacity trade at 6.09M and the reason the next pretraining mix needs
+rehearsal text, not a workaround in the fine-tune.
+
+What was measured and rejected along the way, so it is not repeated:
+
+- lr 1e-4 for 300 steps collapsed onto one arithmetic record (`"88 + 9 is 88."` everywhere).
+- lr 1e-5/3e-5 for 400 steps on the first identity corpus collapsed onto the identity sentence
+  itself (`"I am Chimera 141226."` for every question).
+- 400 further steps at lr 2e-5 gained 0 on seen (12/22) and lost 1 on held-out (9 -> 8), so
+  1,000 steps is the stop point at this LR.
+- The 84-intent identity table and the 34-intent core table both fit the corpus; the core table
+  wins because more phrasings per fact is worth more than more facts at this size.
+
 ## Running the experiment
 
 ```bash
-./chimera_sft_build --out data/sft-identity --identity-only
+./chimera_sft_build --out data/sft-identity-core --identity-core
 ./chimera_sft_build --out data/sft --stories corpus.txt --story-mix 2 --story-chars 240
 
 ./chimera_generate --model configs/chimera-6m.json --checkpoint base.ckpt \
-  --tokenizer data/bytegram-4096.tok --eval data/sft-identity/identity-eval.tsv
+  --tokenizer data/bytegram-4096.tok --eval data/sft-identity-core/identity-eval.tsv
 
-./chimera_train --model configs/chimera-6m.json --data data/sft-identity/facts-train.txt \
+./chimera_train --model configs/chimera-6m.json --data data/sft-identity-core/facts-train.txt \
   --tokenizer data/bytegram-4096.tok --checkpoint sft.ckpt --resume \
-  --batch 8 --sequence 64 --steps 129300 --lr 0.00003 --lr-schedule constant --save
+  --batch 8 --sequence 64 --steps 130000 --lr 0.00003 --lr-schedule constant --save
 
 ./chimera_generate --model configs/chimera-6m.json --checkpoint sft.ckpt \
-  --tokenizer data/bytegram-4096.tok --eval data/sft-identity/identity-eval-seen.tsv
+  --tokenizer data/bytegram-4096.tok --eval data/sft-identity-core/identity-eval-seen.tsv
+```
+
+`--resume` reads the file named by `--checkpoint`, so the base must be copied to the output path
+first; pointing `--checkpoint` at a fresh filename silently resumes from whatever is already
+there. On the GPU trainer the same run is:
+
+```bash
+./chimera_gpu_train --model configs/chimera-6m.json --data data/sft-identity-core/facts-train.txt \
+  --tokenizer data/bytegram-4096.tok --devices 0 --batch 8 --sequence 64 \
+  --steps 130000 --lr 0.00003 --schedule constant --checkpoint sft.ckpt --resume --save
 ```
 
 `--lr-schedule constant` is not laziness. With `--resume`, `--steps` is the absolute horizon, so
 a cosine schedule started at step 129,000 with `--steps 129300` spends the whole fine-tune at the
 floor LR; a `--lr 0.001` run printed `lr 0.000100` at every step. Constant LR is the honest shape
-until the schedule gets a separate origin for fine-tunes.
+until the schedule gets a separate origin for fine-tunes; the lab branch is adding
+`--schedule-origin` for exactly that.
 
-Two measured failure modes to keep in view:
-
-- **lr 1e-4 for 300 steps collapsed the model** onto one memorised arithmetic record
-  (`"88 + 9 is 88."` for every input), and lr 1e-5/3e-5 for 400 steps collapsed it onto the
-  identity sentence itself. 6.09M parameters tolerate only small step counts on a narrow corpus;
-  the evals exist to catch this, and they did.
-- **Rehearsal is not free.** At this size, fine-tuning on instructions alone destroys
-  story-writing within a few hundred steps. `--stories corpus.txt --story-mix N` interleaves N
-  story paragraphs per ten records into `facts-mixed.txt`; the trade-off is that rehearsal dilutes
-  the instruction signal.
+Rehearsal is not free. At this size, fine-tuning on instructions alone destroys story-writing
+within a few hundred steps. `--stories corpus.txt --story-mix N` interleaves N story paragraphs
+per ten records into `facts-mixed.txt`; the trade-off is that rehearsal dilutes the instruction
+signal. The core fine-tune above runs without rehearsal because identity was the only objective;
+the next pretraining mix is where rehearsal belongs.
 
 ## Known limits, stated rather than hidden
 

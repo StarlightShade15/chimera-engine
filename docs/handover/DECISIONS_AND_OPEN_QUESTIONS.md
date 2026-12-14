@@ -246,6 +246,35 @@ CONFIRMED
   optimizer dominates because the moments are in host RAM and the batch is tiny; step time at a
   real training batch is not yet measured. The int8 moments mode is experimental.
 
+### D24 — Identity fine-tuning is a separate corpus and a small, constant-LR run — CONFIRMED
+
+- **Evidence:** `chimera_sft_build --identity-core` generates 485 records (34 intents, 5–8
+  question phrasings each, one canonical answer per intent) into
+  `data/sft-identity-core/facts-train.txt`. Fine-tuned on the 6M base at step 129,000 with
+  `--batch 8 --sequence 64 --lr 3e-5 --schedule constant` for 1,000 steps on one GTX 1080
+  (~35 s), saved as `chimera-141226.ckpt` (73 MB, step 130,200).
+- **Measured:** `chimera_generate --eval` greedy, fresh state per item, 40-token cap:
+  identity held-out phrasings **0/22 → 8/22** contain the answer; training phrasings
+  **0/22 → 12/22**; exact match 0/22 on both because expectations are fragments, which is why
+  the eval reports containment first. Sample answers on the final checkpoint: name, creator,
+  both name meanings ("141226" = base-model training date 14 December 2026; "Chimera" = engine
+  name chosen for the purple/dark theme), refusals ("What is the capital of France?" -> "I don't
+  know."), "What is 2 + 2?" -> "2 + 2 is 4.", and the ChatGPT trap corrected.
+- **Rejected settings, measured:** lr 1e-4, 300 steps -> collapse onto one arithmetic record
+  ("88 + 9 is 88." for every question); lr 1e-5 and 3e-5, 400 steps on the first corpus ->
+  collapse onto "I am Chimera 141226." for every question. A further 400 steps at lr 2e-5 on
+  the core corpus gained 0 on seen and lost 1 on held-out (9 -> 8), so 1,000 steps is the stop.
+- **Cost:** story writing degrades at this size (the model continues prompts with a chat record
+  rather than prose); rehearsal (`--story-mix`) exists but dilutes the identity signal, and the
+  proper fix belongs in the next pretraining mix.
+- **Eval template:** `chimera_generate --eval` must prefix the question with `User: ` and append
+  `\nAssistant:`, matching every training record. Before this was fixed (commit before 4f0aeb3)
+  the numbers measured the template, not the model.
+- **Open:** at 6M the binding is mostly surface-form: near phrasings transfer (8/22), distant
+  paraphrases do not. Whether prompt masking and the `--schedule-origin` change close any of that
+  gap is unmeasured; both are being implemented in the lab branch and need the GPU `--check` gate
+  and a fresh eval before adoption.
+
 ---
 
 ## 2. Rejected or superseded ideas

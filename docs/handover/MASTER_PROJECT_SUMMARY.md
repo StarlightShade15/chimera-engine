@@ -66,6 +66,8 @@ on a CPU, with every arithmetic change gated by a CPU-vs-GPU parity check.
 | GPU device-resident trainer | **DONE**, gated by `--check`; 1–2 GPUs, cosine/linear schedule, activation replay, host offload | `src/train/cuda_trainer.cu`, `tools/chimera_gpu_train.cpp`, commits `22d99c4`, `52d0934` |
 | CPU streaming generation | **DONE**, 345–480 tok/s at 6M | `tools/chimera_generate.cpp`, commit `b486391` |
 | 6M model trained on TinyStories-BPE | **DONE at 30,000 steps**, loss ≈ 4.7–4.9, undertrained | run on Titan X, 1,800 s, see §7 |
+| 6M run on TinyStories-ByteGram | **DONE, 129,000 steps**, ~295M tokens (1.0 epoch), loss 1.8–2.2 band, 40 ktok/s on 2× GTX 1080 replicate | `/workspace/data/6m-bytegram.ckpt`, stopped by the user before the 144,200 cosine horizon; step-time history in §7 |
+| 6M identity fine-tune | **DONE**, `chimera-141226.ckpt` at step 130,200 | 485-record identity corpus, 1,000 steps, lr 3e-5 constant, 0/22 → 8/22 held-out and 12/22 seen on greedy eval; `docs/sft.md`, D24 |
 | 600M GPU parity gate | **DONE, one step PASS** on a single 8 GiB GTX 1080 | `--check` at batch 1 × 4, 5.04 GiB device + 5.04 GiB host, §7 |
 | 600M model trained | **NOT STARTED** | no checkpoint exists |
 | GPU inference (kernels for forward decode on device) | **NOT IMPLEMENTED** | CUDA path is training-only; `chimera_generate` is CPU FP32 |

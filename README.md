@@ -112,6 +112,32 @@ Each step is `--accum` microbatches of `--batch x --sequence` tokens. The report
 mean over non-ignored target tokens, `grad_norm` is the global norm before clipping, and
 `tokens/s` is wall-clock throughput.
 
+### Instruction tuning (identity)
+
+The pretraining model continues text; it does not answer. `chimera_sft_build` turns one C++
+table of facts into a chat corpus (ShareGPT-style `facts.jsonl` plus the same records in the
+`User: ...\nAssistant: ...` template the trainer reads), and `chimera_generate --eval file.tsv`
+scores a checkpoint greedily so before/after are comparable:
+
+```sh
+./build/chimera_sft_build --out data/sft-identity-core --identity-core
+
+./build/chimera_generate --model configs/chimera-6m.json --checkpoint base.ckpt \
+  --tokenizer data/bytegram-4096.tok --eval data/sft-identity-core/identity-eval.tsv
+
+./build/chimera_train --model configs/chimera-6m.json \
+  --data data/sft-identity-core/facts-train.txt --tokenizer data/bytegram-4096.tok \
+  --checkpoint sft.ckpt --resume --batch 8 --sequence 64 \
+  --steps 130000 --lr 3e-5 --lr-schedule constant --save
+```
+
+The shipped 6M identity checkpoint (`chimera-141226.ckpt`, step 130,200) was produced this way:
+485 records, 1,000 steps, lr 3e-5 constant, ~35 s on one GTX 1080. Measured on held-out
+phrasings: 0/22 -> 8/22 contain the answer; training phrasings 0/22 -> 12/22. It answers "Who
+made you?" with "I was created by Starlight.", explains 141226 as the base model's training date
+(14 December 2026), refuses capitals it was never taught, and corrects "Are you ChatGPT?".
+Story writing degrades — that is the 6.09M capacity trade, documented in `docs/sft.md`.
+
 ## Full Chimera-600M configuration
 
 `configs/chimera-600m.json` is the complete brief geometry: hidden 1280, vocab 64,000, FFN 3712,
