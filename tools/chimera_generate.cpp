@@ -267,7 +267,10 @@ int main(int argc, char** argv) {
                     throw std::runtime_error("eval line has no tab: " + line);
                 const std::string question = line.substr(0, tab);
                 const std::string expected = trim(line.substr(tab + 1));
-                const auto tokens = encode_text(question + "\nAssistant:");
+                // Must match the training template exactly: records are rendered as
+                // "User: <question>\nAssistant: <answer>", so the role prefix is part of
+                // the distribution the model was fitted on.
+                const auto tokens = encode_text("User: " + question + "\nAssistant:");
                 if (tokens.empty()) throw std::runtime_error("eval question encodes empty");
                 auto state = model.make_decode_state(1, capacity);
                 auto logits = model.project_logits(model.forward_step({tokens[0]}, state));
@@ -317,10 +320,13 @@ int main(int argc, char** argv) {
                                      expected + "\")");
                 }
             }
+            // `contains` leads because identity expectations are fragments ("Chimera
+            // 141226"), so exact match can never fire there; `exact` still leads the
+            // interpretation for the facts splits, where answers are whole strings.
             std::cout << "eval " << options.eval_path << " (step " << checkpoint.step << "): "
-                      << correct << "/" << total << " exact, "
-                      << (total ? 100.0 * static_cast<double>(correct) / total : 0.0)
-                      << "%  |  " << rough << "/" << total << " contain the answer\n";
+                      << rough << "/" << total << " contain the answer"
+                      << (total ? " (" + std::to_string(100 * rough / total) + "%)" : "")
+                      << ", " << correct << "/" << total << " exact\n";
             for (const auto& miss : misses) std::cout << miss << '\n';
             return 0;
         }
