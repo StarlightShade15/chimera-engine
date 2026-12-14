@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -41,6 +42,8 @@ struct Options {
     std::string checkpoint_path;
     std::string tokenizer_path;
     std::string prompt;
+    std::string eval_path;
+    std::size_t eval_max = 12;
     std::size_t tokens = 64;
     double temperature = 0.8;
     std::size_t top_k = 20;
@@ -54,7 +57,8 @@ struct Options {
         "\nusage: chimera_generate --model path --checkpoint path [--prompt text]"
         "\n                        [--tokens N] [--temperature F] [--top-k N] [--seed N]"
         "\n                        [--kv-capacity N] [--prompt-file path] [--tokenizer path]"
-        "\n                        [--profile]");
+        "\n                        [--eval tsv] [--eval-max N] [--profile]"
+        "\n                       --eval scores exact match on 'question<TAB>answer' lines");
 }
 
 std::size_t parse_size(const std::string& text, const char* flag) {
@@ -97,6 +101,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--seed") options.seed = std::stoull(next());
         else if (flag == "--kv-capacity") options.kv_capacity = parse_size(next(), "--kv-capacity");
         else if (flag == "--tokenizer") options.tokenizer_path = next();
+        else if (flag == "--eval") options.eval_path = next();
+        else if (flag == "--eval-max") options.eval_max = parse_size(next(), "--eval-max");
         else if (flag == "--profile") options.profile = true;
         else usage_error("unknown flag: " + flag);
     }
@@ -233,6 +239,92 @@ int main(int argc, char** argv) {
             return std::string(1, static_cast<char>(static_cast<unsigned char>(id)));
         };
         const auto prompt_tokens = encode_text(options.prompt.empty() ? "\n" : options.prompt);
+        const std::size_t capacity =
+            options.kv_capacity == 0 ? config.context_length : options.kv_capacity;
+
+        // Greedy exact-match scoring for the SFT experiments: `question<TAB>answer` per
+        // line, one fresh decode state per item, stop at the first newline. Deterministic,
+        // so a checkpoint before and after fine-tuning are directly comparable.
+        if (!options.eval_path.empty()) {
+            std::ifstream input(options.eval_path);
+            if (!input) throw std::runtime_error("cannot open eval file: " + options.eval_path);
+            const auto trim = [](const std::string& text) {
+                const auto first = text.find_first_not_of(" \t\r\n");
+                if (first == std::string::npos) return std::string{};
+                const auto last = text.find_last_not_of(" \t\r\n");
+                return text.substr(first, last - first + 1);
+            };
+            std::string line;
+            std::size_t total = 0;
+            std::size_t correct = 0;
+            std::size_t rough = 0;
+            std::vector<std::string> misses;
+            while (std::getline(input, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                const auto tab = line.find('\t');
+                if (tab == std::string::npos)
+                    throw std::runtime_error("eval line has no tab: " + line);
+                const std::string question = line.substr(0, tab);
+                const std::string expected = trim(line.substr(tab + 1));
+                const auto tokens = encode_text(question + "\nAssistant:");
+                if (tokens.empty()) throw std::runtime_error("eval question encodes empty");
+                auto state = model.make_decode_state(1, capacity);
+                auto logits = model.project_logits(model.forward_step({tokens[0]}, state));
+                for (std::size_t index = 1; index < tokens.size(); ++index)
+                    logits = model.project_logits(model.forward_step({tokens[index]}, state));
+                std::string answer;
+                for (std::size_t step = 0; step < options.eval_max; ++step) {
+                    const auto row = logits.to_vector();
+                    std::size_t best = 0;
+                    for (std::size_t id = 1; id < row.size(); ++id)
+                        if (row[id] > row[best]) best = id;
+                    const auto piece = decode_token(static_cast<std::uint32_t>(best));
+                    const auto newline = piece.find('\n');
+                    if (newline != std::string::npos) {
+                        answer += piece.substr(0, newline);
+                        break;
+                    }
+                    answer += piece;
+                    if (answer.size() > expected.size() + 16) break;
+                    logits = model.project_logits(
+                        model.forward_step({static_cast<std::uint32_t>(best)}, state));
+                }
+                const auto got = trim(answer);
+                ++total;
+                // A fact can be right while the sentence around it is wrong, so score
+                // both: `exact` is the whole reply, `contains` is the expected text as a
+                // standalone token group, so "84" does not match inside "184".
+                bool contains = false;
+                for (std::size_t at = got.find(expected); at != std::string::npos;
+                     at = got.find(expected, at + 1)) {
+                    const bool clean_before =
+                        at == 0 || !std::isdigit(static_cast<unsigned char>(got[at - 1]));
+                    const auto after = at + expected.size();
+                    const bool clean_after =
+                        after >= got.size() ||
+                        !std::isdigit(static_cast<unsigned char>(got[after]));
+                    if (clean_before && clean_after) {
+                        contains = true;
+                        break;
+                    }
+                }
+                if (contains) ++rough;
+                if (got == expected) {
+                    ++correct;
+                } else if (misses.size() < 12) {
+                    misses.push_back("  \"" + question + "\" -> \"" + got + "\" (expected \"" +
+                                     expected + "\")");
+                }
+            }
+            std::cout << "eval " << options.eval_path << " (step " << checkpoint.step << "): "
+                      << correct << "/" << total << " exact, "
+                      << (total ? 100.0 * static_cast<double>(correct) / total : 0.0)
+                      << "%  |  " << rough << "/" << total << " contain the answer\n";
+            for (const auto& miss : misses) std::cout << miss << '\n';
+            return 0;
+        }
+
         auto state = model.make_decode_state(1, options.kv_capacity);
 
         std::cerr << "Chimera streaming generation (CPU FP32, KV cache + recurrent state)\n"
@@ -248,8 +340,6 @@ int main(int argc, char** argv) {
                   << (options.kv_capacity == 0 ? config.context_length : options.kv_capacity) << '\n'
                   << "  sampling            : temperature " << options.temperature
                   << ", top-k " << options.top_k << ", seed " << options.seed << '\n';
-        const std::size_t capacity =
-            options.kv_capacity == 0 ? config.context_length : options.kv_capacity;
         const std::size_t trained =
             std::max(config.context_length, config.target_context_length);
         if (capacity > trained) {

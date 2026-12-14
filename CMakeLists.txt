@@ -60,6 +60,8 @@ if(CHIMERA_BUILD_TOOLS)
     target_link_libraries(chimera_generate PRIVATE chimera_core)
     add_executable(chimera_bpe tools/chimera_bpe.cpp)
     target_link_libraries(chimera_bpe PRIVATE chimera_core)
+    add_executable(chimera_sft_build tools/chimera_sft_build.cpp)
+    target_link_libraries(chimera_sft_build PRIVATE chimera_core)
 endif()
 
 # Native CUDA backend. Off by default so CPU-only machines never need a toolkit.

@@ -17,6 +17,7 @@ dist/
 stories.txt
 corpus.txt
 *.jsonl
+!data/sft/facts.jsonl
 *.parquet
 
 # editor / OS
@@ -24,3 +25,4 @@ corpus.txt
 .idea/
 Thumbs.db
 desktop.ini
+data/sft/*.tokens
