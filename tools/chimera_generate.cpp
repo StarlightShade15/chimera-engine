@@ -17,9 +17,24 @@
 #include <string_view>
 #include <vector>
 
+#if defined(_WIN32)
+#include <io.h>
+#include <stdio.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+bool is_terminal(std::FILE* stream) {
+#if defined(_WIN32)
+    return _isatty(_fileno(stream)) != 0;
+#else
+    return isatty(fileno(stream)) != 0;
+#endif
+}
 
 struct Options {
     std::string model_path;
@@ -31,13 +46,15 @@ struct Options {
     std::size_t top_k = 20;
     std::uint64_t seed = 1234;
     std::size_t kv_capacity = 0;
+    bool profile = false;
 };
 
 [[noreturn]] void usage_error(const std::string& message) {
     throw std::invalid_argument(message +
         "\nusage: chimera_generate --model path --checkpoint path [--prompt text]"
         "\n                        [--tokens N] [--temperature F] [--top-k N] [--seed N]"
-        "\n                        [--kv-capacity N] [--prompt-file path] [--tokenizer path]");
+        "\n                        [--kv-capacity N] [--prompt-file path] [--tokenizer path]"
+        "\n                        [--profile]");
 }
 
 std::size_t parse_size(const std::string& text, const char* flag) {
@@ -80,6 +97,7 @@ Options parse(int argc, char** argv) {
         else if (flag == "--seed") options.seed = std::stoull(next());
         else if (flag == "--kv-capacity") options.kv_capacity = parse_size(next(), "--kv-capacity");
         else if (flag == "--tokenizer") options.tokenizer_path = next();
+        else if (flag == "--profile") options.profile = true;
         else usage_error("unknown flag: " + flag);
     }
     if (options.model_path.empty()) usage_error("--model is required");
@@ -100,7 +118,9 @@ float uniform_unit(std::uint64_t& state) {
 }
 
 // Sampling is restricted to ids the active tokenizer can decode; the remaining rows of a
-// larger model vocabulary are unreachable and never sampled.
+// larger model vocabulary are unreachable and never sampled. The top-k is a k-element
+// min-heap over one pass of the logits: the previous partial_sort indexed the whole
+// vocabulary, which allocated and sorted 4,096 entries for every token.
 std::uint32_t sample_token(const std::vector<float>& logits, std::size_t vocabulary,
                            const Options& options, std::uint64_t& rng) {
     vocabulary = std::min(vocabulary, logits.size());
@@ -111,17 +131,29 @@ std::uint32_t sample_token(const std::vector<float>& logits, std::size_t vocabul
             logits.begin());
     }
     const auto k = std::min<std::size_t>(std::max<std::size_t>(options.top_k, 1), vocabulary);
-    std::vector<std::size_t> order(vocabulary);
-    for (std::size_t i = 0; i < vocabulary; ++i) order[i] = i;
-    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(),
-                      [&](std::size_t a, std::size_t b) { return logits[a] > logits[b]; });
+    thread_local std::vector<std::size_t> order;
+    order.clear();
+    order.reserve(k);
+    const auto worse = [&](std::size_t a, std::size_t b) { return logits[a] > logits[b]; };
+    for (std::size_t id = 0; id < vocabulary; ++id) {
+        if (order.size() < k) {
+            order.push_back(id);
+            std::push_heap(order.begin(), order.end(), worse);
+        } else if (logits[id] > logits[order.front()]) {
+            std::pop_heap(order.begin(), order.end(), worse);
+            order.back() = id;
+            std::push_heap(order.begin(), order.end(), worse);
+        }
+    }
+    std::sort(order.begin(), order.end(), worse);
     const float maximum = logits[order[0]];
-    std::vector<float> probabilities(k, 0.0F);
+    thread_local std::vector<double> probabilities;
+    probabilities.assign(k, 0.0);
     double total = 0.0;
+    const double inverse_temperature = 1.0 / options.temperature;
     for (std::size_t i = 0; i < k; ++i) {
-        probabilities[i] = static_cast<float>(
-            std::exp((static_cast<double>(logits[order[i]]) - maximum) /
-                     static_cast<double>(options.temperature)));
+        probabilities[i] = std::exp((static_cast<double>(logits[order[i]]) - maximum) *
+                                    inverse_temperature);
         total += probabilities[i];
     }
     double target = static_cast<double>(uniform_unit(rng)) * total;
@@ -228,20 +260,28 @@ int main(int argc, char** argv) {
         std::cout << options.prompt;
         std::cout.flush();
 
+        model.profile.enabled = options.profile;
+        // Flushing every token is what makes generation watchable, but when stdout is a
+        // pipe or a file the flush costs milliseconds and turns the reported rate into a
+        // measurement of the console. Only a terminal gets a flush per token.
+        const bool interactive = is_terminal(stdout);
         const auto started = Clock::now();
         std::uint64_t rng = options.seed * 0x9e3779b97f4a7c15ULL + 0xD1B54A32D192ED03ULL;
         auto logits = model.project_logits(model.forward_step({prompt_tokens[0]}, state));
         for (std::size_t index = 1; index < prompt_tokens.size(); ++index) {
             logits = model.project_logits(model.forward_step({prompt_tokens[index]}, state));
         }
+        const auto compute_started = Clock::now();
         for (std::size_t generated = 0; generated < options.tokens; ++generated) {
             const auto logits_row = logits.to_vector();
             const auto token = sample_token(logits_row, vocabulary, options, rng);
             std::cout << decode_token(token);
-            std::cout.flush();
+            if (interactive) std::cout.flush();
             logits = model.project_logits(model.forward_step({token}, state));
         }
         const auto elapsed = std::chrono::duration<double>(Clock::now() - started).count();
+        const double compute =
+            std::chrono::duration<double>(Clock::now() - compute_started).count();
         std::cout << '\n';
 
         std::uint64_t evictions = 0;
@@ -250,7 +290,29 @@ int main(int argc, char** argv) {
                   << "generated " << options.tokens << " tokens in " << elapsed << " s ("
                   << (elapsed > 0.0 ? static_cast<double>(options.tokens) / elapsed : 0.0)
                   << " tokens/s), position " << state.position[0]
-                  << ", kv evictions " << evictions << '\n';
+                  << ", kv evictions " << evictions << '\n'
+                  << "  forward + head      : " << compute * 1e3 / static_cast<double>(options.tokens)
+                  << " ms/token, "
+                  << (compute > 0.0 ? static_cast<double>(options.tokens) / compute : 0.0)
+                  << " decode tok/s\n";
+        if (options.profile && model.profile.calls > 0) {
+            const auto& p = model.profile;
+            const double layers = static_cast<double>(p.calls);
+            // p.calls counts layers, not tokens: the first three columns are per layer and
+            // the total is what one token pays across all of them.
+            const auto per_token = [&](double seconds) { return seconds * 1e3; };
+            const auto per_layer = [&](double seconds) { return seconds / layers * 1e3; };
+            std::cerr << "  layers total (ms)   : " << std::setprecision(3)
+                      << per_token(p.norm1 + p.gates1 + p.mixer + p.norm2 + p.ffn + p.gates2 +
+                                   p.mix)
+                      << " over " << static_cast<int>(layers) << " layers\n"
+                      << std::setprecision(3) << "  per layer (ms)      : norm1 "
+                      << per_layer(p.norm1) << " gates1 " << per_layer(p.gates1) << " mixer "
+                      << per_layer(p.mixer) << " norm2 " << per_layer(p.norm2) << " ffn "
+                      << per_layer(p.ffn) << " gates2 " << per_layer(p.gates2) << " mix "
+                      << per_layer(p.mix) << '\n';
+            std::setprecision(2);
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "generation error: " << error.what() << '\n';

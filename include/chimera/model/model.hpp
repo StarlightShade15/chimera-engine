@@ -185,6 +185,21 @@ struct DecodeState {
     std::uint64_t steps = 0;
 };
 
+// Per-section wall time of forward_step, filled only when `profile` is set. The
+// arithmetic is untouched; the clocks are six per layer, far below the millisecond
+// scale of a token.
+struct DecodeProfile {
+    bool enabled = false;
+    double norm1 = 0.0;
+    double gates1 = 0.0;
+    double mixer = 0.0;
+    double norm2 = 0.0;
+    double ffn = 0.0;
+    double gates2 = 0.0;
+    double mix = 0.0;
+    std::uint64_t calls = 0;
+};
+
 class ChimeraModel {
 public:
     explicit ChimeraModel(ChimeraConfig config,
@@ -208,6 +223,8 @@ public:
     // is cached; call invalidate_output_weights() after mutating parameters.
     [[nodiscard]] tensor::Tensor project_logits(const tensor::Tensor& hidden) const;
     void invalidate_output_weights() const { output_weights_.reset(); }
+
+    mutable DecodeProfile profile;
 
 private:
     struct Block {

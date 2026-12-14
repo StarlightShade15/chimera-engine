@@ -456,6 +456,28 @@ Tensor rms_norm(const Tensor& input, const Tensor& weight, float epsilon) {
     Tensor output = Tensor::zeros(input.shape());
     if (width == 0) return output;
     const auto rows = input.numel() / width;
+    if (input.is_contiguous() && weight.is_contiguous()) {
+        // Decode calls this twice per layer on one row, so the per-element accessor was
+        // most of the layer's non-matmul time; the contiguous form is two linear passes.
+        const auto source = input.data();
+        const auto scale_weight = weight.data();
+        auto destination = output.mutable_data();
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto base = row * width;
+            float mean_square = 0.0F;
+            for (std::size_t column = 0; column < width; ++column) {
+                const float value = source[base + column];
+                mean_square += value * value;
+            }
+            mean_square /= static_cast<float>(width);
+            const float scale = 1.0F / std::sqrt(mean_square + epsilon);
+            for (std::size_t column = 0; column < width; ++column) {
+                destination[base + column] =
+                    source[base + column] * scale * scale_weight[column];
+            }
+        }
+        return output;
+    }
     for (std::size_t row = 0; row < rows; ++row) {
         float mean_square = 0.0F;
         for (std::size_t column = 0; column < width; ++column) {

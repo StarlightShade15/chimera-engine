@@ -2,6 +2,7 @@
 #include "model_internal.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -291,10 +292,20 @@ tensor::Tensor ChimeraModel::forward_step(const std::vector<std::uint32_t>& toke
 
     std::size_t delta_index = 0;
     std::size_t attention_index = 0;
+    const bool profiling = profile.enabled;
+    using ProfileClock = std::chrono::steady_clock;
+    auto mark = [&](double& slot, ProfileClock::time_point& since) {
+        const auto now = ProfileClock::now();
+        slot += std::chrono::duration<double>(now - since).count();
+        since = now;
+    };
+    ProfileClock::time_point stamp = ProfileClock::now();
     for (std::size_t layer = 0; layer < blocks_.size(); ++layer) {
         const auto& block = blocks_[layer];
         const auto normalized = block.norm1.forward(hidden);
+        if (profiling) mark(profile.norm1, stamp);
         const auto gates = controller_.gates(normalized, layer);
+        if (profiling) mark(profile.gates1, stamp);
         tensor::Tensor mixed;
         if (block.type == LayerType::DeltaNet) {
             if (delta_index >= state.deltanet.size()) {
@@ -310,6 +321,7 @@ tensor::Tensor ChimeraModel::forward_step(const std::vector<std::uint32_t>& toke
             mixed = block.attention->forward_step(normalized,
                                                   state.caches[attention_index++], position);
         }
+        if (profiling) mark(profile.mixer, stamp);
         const auto hidden_data = hidden.data();
         const auto memory_data = memory.data();
         const auto mixed_data = mixed.data();
@@ -326,8 +338,11 @@ tensor::Tensor ChimeraModel::forward_step(const std::vector<std::uint32_t>& toke
             }
         }
         const auto ff_input = block.norm2.forward(updated);
+        if (profiling) mark(profile.norm2, stamp);
         const auto ffn = block.ffn.forward(ff_input);
+        if (profiling) mark(profile.ffn, stamp);
         const auto ffn_gates = controller_.gates(ff_input, layer);
+        if (profiling) mark(profile.gates2, stamp);
         const auto ffn_data = ffn.data();
         const auto ffn_gate_data = ffn_gates.data();
         for (std::size_t row = 0; row < batch; ++row) {
@@ -335,6 +350,10 @@ tensor::Tensor ChimeraModel::forward_step(const std::vector<std::uint32_t>& toke
             for (std::size_t d = 0; d < hidden_size; ++d) {
                 updated_data[row * hidden_size + d] += ffn_gate * ffn_data[row * hidden_size + d];
             }
+        }
+        if (profiling) {
+            mark(profile.mix, stamp);
+            ++profile.calls;
         }
         hidden = updated;
     }

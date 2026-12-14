@@ -158,6 +158,45 @@ void test_matrix_multiplication() {
     throws([&] { (void)backend::cpu::matmul(a, a); }, "matmul rejects mismatched inner dimensions");
     throws([&] { (void)backend::cpu::matmul(tensor::Tensor::zeros({2, 2, 2}), b); },
            "matmul rejects rank other than two");
+
+    // The single-row path slices columns across a team, and it is the whole cost of
+    // generating a token. Every column is an independent dot product, so the sliced
+    // result must equal the plain one exactly, not approximately.
+    {
+        constexpr std::size_t reduction = 384;
+        constexpr std::size_t columns = 640;
+        std::vector<float> row(reduction);
+        std::vector<float> matrix(reduction * columns);
+        for (std::size_t i = 0; i < reduction; ++i) {
+            row[i] = 0.001F * static_cast<float>((i * 17) % 41) - 0.02F;
+        }
+        for (std::size_t i = 0; i < matrix.size(); ++i) {
+            matrix[i] = 0.0005F * static_cast<float>((i * 29) % 53) - 0.013F;
+        }
+        const auto left = tensor::Tensor::from_vector({1, reduction}, row);
+        const auto right = tensor::Tensor::from_vector({reduction, columns}, matrix);
+        const auto fast = backend::cpu::matmul(left, right);
+        auto slow = std::vector<float>(columns, 0.0F);
+        for (std::size_t j = 0; j < columns; ++j) {
+            for (std::size_t k = 0; k < reduction; ++k) {
+                slow[j] += row[k] * matrix[k * columns + j];
+            }
+        }
+        check(fast.to_vector() == slow,
+              "column-sliced row-vector matmul is exact against the plain dot products");
+        const auto stacked = tensor::Tensor::from_vector({1, reduction}, row);
+        const auto rows = backend::cpu::matmul(
+            tensor::Tensor::from_vector({2, reduction}, [&] {
+                std::vector<float> doubled(row);
+                doubled.insert(doubled.end(), row.begin(), row.end());
+                return doubled;
+            }()),
+            right);
+        check(rows.to_vector().size() == 2 * columns, "multi-row matmul still returns every row");
+        for (std::size_t j = 0; j < columns; ++j) {
+            near(rows.value_linear(j), slow[j], 1.0e-6F, "multi-row matmul matches the dot products");
+        }
+    }
 }
 
 chimera::model::ChimeraConfig tiny_config() {
