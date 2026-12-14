@@ -167,7 +167,7 @@ smoke-test numbers, not a pretraining result and not a claim about the 660M mode
 
 ## Testing
 
-`tests/test_main.cpp` runs 2,104 checks covering tensor storage/views, broadcasting, softmax edge
+`tests/test_main.cpp` runs 2,128 checks covering tensor storage/views, broadcasting, softmax edge
 cases, RMSNorm, matmul (scalar/parallel/non-contiguous), the DeltaNet streaming-state contract
 against an independent scalar reference, sparse-attention causality, Engram hashing against an
 independent reference, the parameter ledger, autograd finite differences, a **whole-model

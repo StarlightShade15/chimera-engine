@@ -3,7 +3,7 @@
 **Purpose:** separate what was decided from what was proposed, what was measured from what was
 assumed, and what is still unknown. If a future agent reads only one section, it should read §6
 (open questions) and §7 (contradictions).
-**Code state:** commit `b486391`.
+**Code state:** commit `52d0934`.
 **Evidence standard:** a decision is “confirmed” only if it is expressed in a file that the build
 or tests depend on. Conversation memory is not evidence; where a claim exists only in conversation
 it is marked as such.
@@ -106,7 +106,8 @@ CONFIRMED
 ### D8 — `--check` is mandatory before any training run — CONFIRMED (process)
 
 - Gate: loss relative error ≤ 2e-3 and every tensor ≤ 2e-3 relative or 1e-4 absolute.
-- Achieved: GTX 1080 1.1e-7 loss rel / 1.04e-5 worst gradient rel; Titan X 0.0 / 2.2e-6.
+- Achieved: GTX 1080 1.1e-7 loss rel / 1.04e-5 worst gradient rel; Titan X 0.0 / 2.2e-6;
+  two-GPU 6M 9e-8 / 7.2e-6; 600M on one GTX 1080 8e-8 / 3.4e-5 (batch 1 × 4, moments in RAM).
 - **Limitation:** the gate proves the device maths matches the tape at one shape. It does not
   prove the run configuration is good, nor that other shapes are covered.
 
@@ -185,8 +186,10 @@ CONFIRMED
 
 ### D19 — FP32 is the only compute precision — CONFIRMED
 
-- **Evidence:** no BF16/FP16 buffers in the trainer; `Tensor` is FP32; checkpoint tensors are FP32.
-- **Consequence:** 16·N bytes of training state; 600M needs ≥ 16 GiB before activations.
+- **Evidence:** no BF16/FP16 arithmetic buffers in the trainer; `Tensor` is FP32; checkpoint tensors
+  are FP32. Replay storage may be fp16/bf16 and host moments int8; they are converted back to FP32.
+- **Consequence:** 16·N bytes of training state; 600M needs host offload or sharding to fit 8 GiB
+  cards (D22, D23).
 
 ### D20 — Batch 10 was the measured optimum on the GTX 1080 — EXPERIMENTAL
 
@@ -194,6 +197,35 @@ CONFIRMED
   in the old attention backward.
 - **Status:** the measurement predates the three-pass backward rewrite. It is **not** evidence for
   the current kernel. Re-sweep before quoting.
+
+### D21 — ByteGram is imported as a second learned tokenizer family — CONFIRMED
+
+- **Evidence:** `ByteGramTokenizer` (`src/data/bytegram.cpp`), `LearnedTokenizer::from_blob`
+  dispatch, `test_bytegram_tokenizer`; both trainers and `chimera_generate` accept its blob.
+- **Choices:** keep raw bytes (no lowercase/marker stripping); `bytegram` scores 2–6-byte pieces by
+  `count × log(length)` and reranks by realized savings; `bytegram-word` adds word-aware pieces up
+  to 16 bytes; deterministic tie-breaks; CPU-only trainer, vocabulary up to 65,536.
+- **Measured:** held-out TinyStories (2 MiB, vocab 4096): `bytegram-word` 4.4509 bytes/token in
+  0.30 s, `bytegram` 4.0664 in 0.71 s, BPE `word` 4.3421 in 6.70 s.
+
+### D22 — Multi-GPU training is single-host synchronous layer sharding — CONFIRMED
+
+- **Evidence:** `22d99c4`, `docs/multi-gpu.md`, `--devices 0,1`. One process, one checkpoint, no
+  NCCL. Embeddings/Engram/controller/final norm replicated; layer tensors owned by one device;
+  gradients reduced on the owner with bounded transfers.
+- **Measured:** 6M two-GPU `--check` PASS (loss rel 9e-8, worst grad 7.2e-6); 60 steps at
+  17.66 steps/s (2,418–2,485 tok/s) and a 100-step run at 18.2 steps/s, batch 4 × 32, micro-batch
+  1, `--activations recompute`.
+
+### D23 — Host offload and activation policies are explicit, budgeted options — CONFIRMED
+
+- **Evidence:** `--offload-optimizer`, `--offload-weights`, `--auto-offload`, `--vram-mb`,
+  `--ram-mb`, `--activations auto|keep|recompute|host`, `--checkpoint-dtype`, `--moments-int8`.
+- **Measured:** 600M one-step `--check` PASS on one 8 GiB GTX 1080 with 5.04 GiB of AdamW moments
+  in host RAM (total device 5.04 GiB: 2.52 weights + 2.52 gradients; batch 1 × 4). A two-step run
+  took 6.47 s (0.31 steps/s): forward 26–28 ms, backward 0.31–0.34 s, optimizer 2.88 s. The
+  optimizer dominates because the moments are in host RAM and the batch is tiny; step time at a
+  real training batch is not yet measured. The int8 moments mode is experimental.
 
 ---
 
@@ -230,6 +262,9 @@ CONFIRMED
 | BPE 32 MB slice vs full corpus | tokenizer quality | 4.36892 bytes/token on the full corpus | 32 MB slice |
 | BPE `stream` | reference algorithm | hours on 200 MB | only for verification |
 | 1M, batch 1×5 / 2×8 / 2×12 | emulator parity | loss matched to printed digits | as a test |
+| 2× GTX 1080, 6M, batch 4 × 32 | two-GPU sharding + offload | `--check` PASS; 17.66–18.2 steps/s, 2,418–2,485 tok/s | candidate for the next run |
+| 600M, batch 1 × 4, one GTX 1080 | 600M gate with host moments | PASS, loss rel 8e-8, worst grad 3.4e-5 | as the correctness gate |
+| TinyStories 2 MiB, vocab 4096 | ByteGram vs BPE | 4.07 / 4.45 vs 4.34 bytes/token; 0.7 / 0.3 s vs 6.7 s | tokenizer candidate |
 
 ---
 
@@ -246,8 +281,8 @@ These are believed but not demonstrated. Do not build a plan that depends on one
 | A5 | Batch 16 is near-optimal on the Titan X | Chosen because it fit; no sweep. |
 | A6 | The Engram factor width 256 is adequate | No collision or ablation study. |
 | A7 | Two epochs of TinyStories is enough for 6M | 1.34 epochs was short; the requirement is unknown. |
-| A8 | 600M fits an 11 GiB card | 9.84 GiB state + activations + workspace + arena; not attempted. |
-| A9 | The three latest CUDA commits are faster | Correctness verified with the host emulator; no GPU timing since the card was deleted. |
+| A8 | 600M needs an 11 GiB card | Superseded by measurement: the one-step gate fits an 8 GiB card with moments in host RAM. A training batch may still need more. |
+| A9 | The three latest CUDA commits are faster | `22d99c4` has parity and one 100-step timing on two 1080s; `d17cd0a`/`5f4e214`/`c34ee29` were never profiled individually on hardware. |
 | A10 | `context_length 64` is the intended training context | The run used 128; the field is not enforced. |
 | A11 | Tied embeddings are better than untied at this scale | Chosen for parameter economy; no comparison. |
 | A12 | The 4,096 vocabulary is the right size for 6M | Chosen to make BPE fit the GPU path; no sweep. |
@@ -283,16 +318,20 @@ reconstructed from the tree.
 `configs/chimera-6m.json` declares `context_length 64`, `target_context_length 128`; the run used
 sequence 128. Nothing in the GPU path enforces either value, but `EngramMemory::lookup` on the CPU
 path throws when the sequence exceeds `context_length`, so the two paths disagree about whether the
-field is a limit. Options: set `context_length` to 128 and treat the field as descriptive; or
-enforce `sequence ≤ context_length` consistently and retrain at 64. **Decision needed before the
-next run**, because it changes the data windows, the attention pattern that is exercised, and
-whether CPU-vs-GPU debugging is possible at the chosen shape.
+field is a limit. (`chimera_gpu_train --check` works around this by raising the host copy of
+`context_length` to the run's sequence; the CPU CLI and `TrainableChimera` still enforce the file.)
+Options: set `context_length` to 128 and treat the field as descriptive; or enforce
+`sequence ≤ context_length` consistently and retrain at 64. **Decision needed before the next run**,
+because it changes the data windows, the attention pattern that is exercised, and whether CPU-vs-GPU
+debugging is possible at the chosen shape.
 
 ### Q2 — What is the LR schedule for GPU pretraining?
 
-The GPU trainer has no schedule. A cosine decay 3e-4 → 3e-5 with 500 warmup steps is the
-recommended default (TRAINING_PLAN §6.3), but it is a recommendation, not a decision, and it is
-not implemented. **Blocking** the next pretraining run.
+The GPU trainer now supports constant, cosine and linear schedules with warmup (`--schedule`,
+`--warmup`, `--min-lr`), anchored to the absolute optimizer step. A cosine decay 3e-4 → 3e-5 with
+500 warmup steps is the recommended default (TRAINING_PLAN §6.3), but it is a recommendation, not a
+decision, and no run has used it yet. **Blocks the next pretraining experiment only in the sense
+that someone must pick the curve.**
 
 ### Q3 — Is the 6M flat tail schedule, data or capacity?
 
@@ -313,10 +352,10 @@ the data nor the filter exists. **UNKNOWN — REQUIRES DECISION.**
 
 ### Q6 — How is the 600M correctness gate run?
 
-The CPU tape at 660M needs roughly 2.46 GiB of parameters plus tape nodes and gradients, so a
-32 GB host. Options: rent a large host once for the gate; add a narrow gate (subset of layers,
-or one component at a time); or accept a BF16 CPU tape. Each has a different meaning for “PASS”.
-**UNKNOWN — REQUIRES DECISION.**
+Answered by measurement: a real one-step gate on the full geometry passed on one 8 GiB GTX 1080
+with a 15 GiB host, batch 1 × 4, and the moments offloaded to RAM. The CPU tape fits because the
+gate uses one short sequence. Re-running at the intended training batch and on two GPUs is still a
+decision: it changes the measured activation footprint and the step time.
 
 ### Q7 — Is a server allowed a third-party HTTP dependency?
 
@@ -425,6 +464,8 @@ silent.
   Worse, the CPU path *does* enforce it in `EngramMemory::lookup`, which throws when the sequence
   exceeds `context_length`. So the CPU tape cannot reproduce the 128-token run on this config,
   while the GPU can — a genuine behavioural difference between the two paths, not a cosmetic one.
+  `chimera_gpu_train --check` hides it by raising the host copy of `context_length` to the run's
+  sequence; the CPU trainer does not.
 - **Action:** recorded as Q1/Q14. Not “fixed” by editing the config, because that would rewrite
   history. Fixing the divergence is a roadmap item (enforce in both paths or in neither).
 
@@ -495,6 +536,13 @@ silent.
 | 1.04e-5 / 2.2e-6 | worst gradient relative error on 1080 / Titan X |
 | 16.3 → 0.9 µs | RMSNorm per call, width 256, workstation |
 | 105 → 345–480 tok/s | CPU decode before/after `b486391` |
+| 18.2 steps/s | 6M, 2× GTX 1080, batch 4 × 32, micro-batch 1, recompute, 100-step run, `22d99c4` |
+| 17.66 steps/s / 2,418–2,485 tok/s | same shape, 60-step run; use this range |
+| 0.31 steps/s | 600M, one GTX 1080, batch 1 × 4, moments in RAM; optimizer 2.88 s of the 3.23 s step |
+| 9e-8 / 7.2e-6 | two-GPU 6M `--check` loss relative / worst gradient relative |
+| 8e-8 / 3.4e-5 | 600M one-step `--check` loss relative / worst gradient relative, batch 1 × 4, one GTX 1080 |
+| 5.04 GiB host | 600M AdamW moments offloaded to pinned RAM in the gate |
+| 4.4509 / 4.0664 / 4.3421 bytes/token | held-out TinyStories 2 MiB, vocab 4096: `bytegram-word` / `bytegram` / BPE `word` |
 
 ---
 

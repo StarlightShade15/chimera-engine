@@ -2,7 +2,7 @@
 
 **Status:** living handover document
 **Repository:** `C:\Users\PCP-ELEVE\dossier-f217dca2\Chimera` (git, remote pushed)
-**Last code state described:** commit `b486391` (`perf: 2.6x CPU decode, decode profiler, heap top-k sampling`)
+**Last code state described:** commit `52d0934` (`feat: import ByteGram tokenizer with LearnedTokenizer interface`)
 **Document written:** December 2026
 
 This document is the entry point. It states what Chimera is, what exists, what was measured,
@@ -62,9 +62,11 @@ on a CPU, with every arithmetic change gated by a CPU-vs-GPU parity check.
 | CPU training CLI | **DONE** | `tools/chimera_train.cpp` |
 | Byte tokenizer | **DONE** | `src/data/text.cpp` |
 | BPE tokenizer, word + stream methods, CPU + GPU | **DONE** (GPU byte-identical on Titan X) | `src/data/bpe.cpp`, `src/data/bpe_cuda.cu`, commit `bad746f` |
-| GPU device-resident trainer | **DONE, gated by `--check`** | `src/train/cuda_trainer.cu`, `tools/chimera_gpu_train.cpp` |
+| ByteGram tokenizer, `bytegram` and `bytegram-word`, CPU | **DONE**, 4.45 bytes/token at vocab 4096 on held-out TinyStories | `src/data/bytegram.cpp`, commit `52d0934` |
+| GPU device-resident trainer | **DONE**, gated by `--check`; 1–2 GPUs, cosine/linear schedule, activation replay, host offload | `src/train/cuda_trainer.cu`, `tools/chimera_gpu_train.cpp`, commits `22d99c4`, `52d0934` |
 | CPU streaming generation | **DONE**, 345–480 tok/s at 6M | `tools/chimera_generate.cpp`, commit `b486391` |
 | 6M model trained on TinyStories-BPE | **DONE at 30,000 steps**, loss ≈ 4.7–4.9, undertrained | run on Titan X, 1,800 s, see §7 |
+| 600M GPU parity gate | **DONE, one step PASS** on a single 8 GiB GTX 1080 | `--check` at batch 1 × 4, 5.04 GiB device + 5.04 GiB host, §7 |
 | 600M model trained | **NOT STARTED** | no checkpoint exists |
 | GPU inference (kernels for forward decode on device) | **NOT IMPLEMENTED** | CUDA path is training-only; `chimera_generate` is CPU FP32 |
 | Quantization | **int8 matrix path + tests only**, not wired into model | `src/quantization/quantize.cpp` |
@@ -72,7 +74,7 @@ on a CPU, with every arithmetic change gated by a CPU-vs-GPU parity check.
 | Continuous batching, paged KV, BF16 | **NOT IMPLEMENTED** | — |
 | AMD GPU | **NOT IMPLEMENTED, no plan recorded** | — |
 
-Test suite: **2,104 checks, 0 failures** on the last commit (`chimera_tests`, 2104 checks).
+Test suite: **2,128 checks, 0 failures** on the last commit (`chimera_tests`, 2,128 checks).
 
 ---
 
@@ -149,6 +151,39 @@ function bodies) diffed against the CPU autograd tape, because the workstation h
 The emulator results are real parity results for the same algebra, not GPU timings; GPU timings
 come only from the rented box.
 
+### Phase 8 — Multi-GPU trainer, schedule, offload (`22d99c4`)
+
+- `22d99c4` *"Shard CUDA training across GPUs and add memory planning, offload and checkpoint
+  replay"*: synchronous data/tensor hybrid across visible GPUs in one process, one checkpoint.
+  Layer tensors have one owner; embeddings, Engram, controller and final norm are replicated;
+  two staging slots prefetch each layer; gradients stay on every GPU and the owner reduces them
+  with bounded transfers. No NCCL.
+- Cosine/linear schedules with warmup now exist in the GPU trainer (the CPU schedule code is
+  reused; `--schedule`, `--warmup`, `--min-lr`).
+- Activation policies `keep`/`recompute`/`host`, AdamW-moment and weight offload to pinned RAM,
+  int8 host moments, fp16/bf16 replay storage, `--memory-detail`.
+- Checkpoint save/load is streamed one tensor at a time (`save_streamed`/`load_streamed`), so a
+  600M checkpoint (~7.38 GiB) never needs a second full copy in RAM.
+- Strided CTOK shards are now wired into both training CLIs (`--shard file.ctok --shard-weight F`),
+  and the CPU trainer gained `--checkpoint-layers` replay.
+
+### Phase 9 — ByteGram tokenizer import (`52d0934`)
+
+The owner's `StarlightShade15/ByteLevelTokenizer` was ported as a second learned tokenizer:
+
+- `bytegram`: greedy longest-match over 2–6-byte pieces, candidates scored by
+  `count × log(length)` and then **reranked by realized savings** (`hits × (length − 1)`) after a
+  trial segmentation — the rerank is what stops overlapping n-grams from never winning.
+- `bytegram-word`: half the budget for whole word stems (up to 16 bytes), the rest by realized
+  savings, with re-segmentation after each group.
+- Both use a byte trie, preserve case/newlines/arbitrary bytes, round-trip exactly, and serialize
+  to a deterministic blob (`chimera-bytegram 1|2`) that `LearnedTokenizer::from_blob` dispatches.
+- The port deliberately does **not** copy the Python corpus cleaning (strip `<unk>`/`@-@`,
+  normalise en dash, lowercase ASCII); that is a data-pipeline step, and lowercasing is lossy.
+- A candidate-selection bug in the first import was found on the rented box (the heap comparator
+  kept the worst candidates, producing 255 arbitrary bigrams and 1.04 bytes/token); fixed, with a
+  regression test.
+
 ---
 
 ## 4. Architecture at a glance (details in `ARCHITECTURE_SPECIFICATION.md`)
@@ -188,7 +223,7 @@ training target because it fits an 11 GiB card with a 1 GiB arena at batch 16 ×
 ## 5. Engine stack (details in `ENGINEERING_REQUIREMENTS.md`)
 
 ```
-include/chimera/...             public headers, 20 files
+include/chimera/...             public headers, 25 files
 src/core/thread_pool.cpp        persistent pool (parallel_for)
 src/tensor/                     shared-storage tensors, views, dtype, rms_norm
 src/backend/cpu.cpp             GEMM (blocked, float4, row-vector path, SliceTeam)
@@ -196,13 +231,14 @@ src/autograd/tape.cpp           reverse-mode tape, ~307 raw access sites
 src/training/optimizer.cpp      AdamW (CPU)
 src/model/                      config, linear, sequence_layers, kv_cache, engram, chimera
 src/train/                      schedule, ops, trainable_model, trainer
-src/data/                       synthetic, text (byte corpus + cache), bpe, bpe_cuda.cu
+src/data/                       synthetic, text (byte corpus + cache), bpe, bytegram, bpe_cuda.cu
 src/checkpoint/checkpoint.cpp   CHMKPKT1 v2 format, checksummed
 src/backend/cuda/blas.cu        cuBLAS wrapper + add/scale/SiLU/GELU/sum/softmax/RMSNorm
-src/train/cuda_trainer.cu       full device trainer: forward, backward, AdamW, clip
+src/train/cuda_trainer.cu       full device trainer: forward, backward, AdamW, clip, sharding,
+                                offload, activation policy, schedules
 tools/                          chimera_train, chimera_generate, chimera_bpe,
                                 chimera_bpe_gpu, chimera_gpu_train, chimera_gpu_probe
-tests/test_main.cpp             2,104 checks, no external framework
+tests/test_main.cpp             2,128 checks, no external framework
 ```
 
 Design rules that constrain everything:
@@ -230,14 +266,24 @@ Design rules that constrain everything:
 - **Tokenizer:** BPE vocabulary 4,096 (3,840 merges), word-frequency method, trained on a **32 MB
   sample** (`--limit-bytes 33554432`) — 44.2 s on one CPU core, 2.45 s on the Titan X, blobs
   byte-identical. Result: 4.36892 bytes/token, exact round trip, corpus = 45,845,582 tokens.
+  ByteGram is now an alternative: `bytegram-word` at vocab 4,096 reaches **4.4509 bytes/token on
+  held-out TinyStories** and trains in 0.27 s on 2 MiB (BPE `word`: 4.3421, 6.70 s; `bytegram`:
+  4.0664, 0.53 s). Both blobs load through the same `--tokenizer` flag.
 - **GPU trainer:** device-resident parameters, gradients, AdamW moments and activations; one step
-  uploads ids/targets and downloads one loss scalar and one gradient-norm scalar.
+  uploads ids/targets and downloads one loss scalar and one gradient-norm scalar. With
+  `--devices 0,1` the work is sharded across GPUs; with `--offload-optimizer` / `--auto-offload`
+  the moments and optionally the layer weights live in pinned host RAM. Measured on two 1080s at
+  6M, batch 4 × 32: **17.66–18.2 steps/s, 2,418–2,485 tok/s** (60- and 100-step runs). A 600M
+  gate at batch 1 × 4 fits a single 8 GiB card with 5.04 GiB of moments in RAM; that shape runs at
+  0.31 steps/s because the offloaded optimizer takes 2.88 s of each 3.23 s step.
 - **Optimizer:** AdamW, β = (0.9, 0.999), ε = 1e-8, no weight decay in the runs so far (flag
   exists), global-norm clip 1.0.
-- **Schedule:** the **CPU** trainer has constant/linear/cosine with warmup. The **GPU** trainer has
-  **no LR schedule** — the rate is constant for the whole run. This is a known gap, not a design
-  choice.
-- **Precision:** FP32 everywhere, devices and host. No BF16/FP16, no loss scaling.
+- **Schedule:** constant/linear/cosine with warmup on both paths. The GPU trainer reuses the CPU
+  `ScheduleConfig` and anchors decay to the absolute optimizer step, so a resume continues the
+  same curve. The 6M run of record used a constant 3e-4 because the schedule did not exist then.
+- **Precision:** FP32 everywhere, devices and host. Checkpoint replay storage can be fp16/bf16
+  (weights are still materialised in FP32 on the device), host optimizer moments can be compressed
+  to int8 per block; no BF16 compute, no loss scaling.
 - **Checkpoints:** every 500 steps, a single `.ckpt` holding config JSON, parameters, AdamW moments,
   step, corpus position, tokens seen and the tokenizer blob. A `<checkpoint>.lock` file holding a
   pid enforces one trainer per checkpoint; `save` refuses to replace a checkpoint whose recorded
@@ -258,9 +304,10 @@ and/or more capacity, not more steps at 3e-4.
 
 | Machine | Card | Role | Result |
 |---|---|---|---|
-| Workstation | none (12-core CPU, MinGW-w64 GCC 16.2) | build, tests, CPU benchmarks | 2,104 checks pass; 6M decode 345–480 tok/s |
+| Workstation | none (12-core CPU, MinGW-w64 GCC 16.2) | build, tests, CPU benchmarks | 2,128 checks pass; 6M decode 345–480 tok/s |
 | Rented #1 | GTX 1080 8 GiB, sm_61, CUDA 12.8 | kernel development, first 6M run | 27,750 tok/s at batch 10 after `d4f7ffa` |
 | Rented #2 | **TITAN X (Pascal) 11 GiB, 28 SMs, sm_61**, Ubuntu 24.04, 4 vCPU | BPE + 6M training | BPE 2.45 s; training 16.13 steps/s ≈ 33.0 ktok/s |
+| Rented #3 | **2× GTX 1080 8 GiB, sm_61**, Ubuntu 24.04, 4 vCPU, CUDA 12.8 installed from the NVIDIA apt repo (the image ships CUDA 13.0, which cannot build sm_61), 15 GiB RAM | 6M multi-GPU + parity, 600M gate and step timing | 6M two-GPU `--check` PASS (loss rel 9e-8, worst grad 7.2e-6); 17.66–18.2 steps/s; **600M one-step `--check` PASS** on one GPU (loss rel 8e-8, worst grad 3.4e-5); 600M batch 1 × 4 at 0.31 steps/s with offloaded moments |
 
 Operational facts learned the hard way, recorded so they are not relearned:
 
@@ -288,16 +335,19 @@ Confirmed, with evidence:
 6. **GPU trainer is a separate device-resident implementation**, gated by `--check` against the
    CPU tape. Justified in `README.md`.
 7. **`--check` is mandatory before any training run.** Gate: loss relative error ≤ 2e-3 and every
-   gradient ≤ 2e-3 relative or 1e-4 absolute. Achieved on the GTX 1080: loss relative error
-   1.1e-7, worst gradient `token_embedding` at max abs 3.99e-6 / max rel 1.04e-5. On the Titan X
-   at batch 2 × 32: loss relative error 0.0, worst gradient 2.2e-6. The host emulator matched the
-   tape to 6e-6 on the 1M geometry.
+   gradient ≤ 2e-3 relative or 1e-4 absolute. Achieved: GTX 1080 6M loss rel 1.1e-7 / worst grad
+   rel 1.04e-5; Titan X loss rel 0.0 / 2.2e-6; two-GPU 6M loss rel 9e-8 / 7.2e-6; 600M single-GPU
+   loss rel 8e-8 / 3.4e-5 (batch 1 × 4, with host-offloaded moments). The host emulator matched
+   the tape to 6e-6 on the 1M geometry.
 8. **BPE `word` method is the default**, `stream` is kept as the bit-identical reference.
+   ByteGram (`bytegram` / `bytegram-word`) is the second learned tokenizer family.
 9. **Corpus ids cached next to the corpus**, keyed by tokenizer hash + source byte count.
 10. **Decode limit is the KV cache capacity**, not the trained context; the CLI warns when the
     request exceeds the trained width.
 11. **Batch 10 was the measured optimum on the 1080** (batch 15 was 6% slower); the 6M Titan X run
-    used batch 16.
+    used batch 16. The multi-GPU run used a global batch of 4 × 32 with one row per GPU per pass.
+12. **The 600M correctness gate is a real GPU run, not a narrow subset.** It passes on an 8 GiB
+    card with moments in host RAM; a full 600M step fits 15 GiB host + 8 GiB device with offload.
 
 Rejected or superseded:
 
@@ -318,10 +368,14 @@ Rejected or superseded:
    proposed but **not run**.
 2. **No GPU inference path.** Generation is CPU-only; a 600M decode on CPU is estimated at a few
    tokens/s (see engine spec §memory) and has never been measured.
-3. **No LR schedule in the GPU trainer.** Constant LR is the single most likely cause of the flat
-   tail.
-4. **600M has never been instantiated outside the CPU registry check** — no forward pass on GPU, no
-   training, no activation-memory measurement. The 1 GiB arena at batch 16 × 128 fits 6M only.
+3. **The 6M flat tail is still unexplained.** The GPU trainer now has cosine/linear schedules, so
+   the schedule-vs-capacity experiment can finally be run, but has not been.
+4. **600M passes `--check`; it has no training run and only a tiny-batch step time.** Parity and
+   throughput were measured at batch 1 × 4 with the moments in host RAM, on one 8 GiB card:
+   0.31 steps/s, with 2.88 s of the 3.23 s step spent in the offloaded optimizer. The per-step
+   throughput at batch 2 × 32, and the two-GPU 600M plan, are unmeasured. The benchmark matrix
+   (6M two-GPU throughput vs global batch and activation policy; BPE vs ByteGram training run) was
+   not completed on the rented box.
 5. **Engram tables are dense and fully trained**; no sparse optimizer state, no eviction, no
    sharing. At 600M they are 64M parameters of AdamW state (768 MB fp32 incl. moments) — affordable,
    but the tables see few gradients per step and may be undertrained.

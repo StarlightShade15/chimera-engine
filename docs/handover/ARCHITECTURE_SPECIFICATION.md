@@ -452,7 +452,7 @@ norms 0.25 MB, Engram 256.00 MB, controller 0.005 MB. Total **2,641,316,140 byte
 
 ## 5. Memory model
 
-### 5.1 Training (FP32, no sharding)
+### 5.1 Training (FP32, single host, optional sharding and host offload)
 
 | Item | Formula | 600M value |
 |---|---|---:|
@@ -462,10 +462,12 @@ norms 0.25 MB, Engram 256.00 MB, controller 0.005 MB. Total **2,641,316,140 byte
 | AdamW second moment | 4·N | 2.46 GiB |
 | **training state, no activations** | 16·N | **9.84 GiB** |
 
-Engine observation: at 600M, 16·N is 9.84 GiB, which **does not fit an 8 GiB card** and only just
-fits an 11 GiB card before activations. This is why 6M is the trained geometry and why the 600M run
-is not scheduled on consumer hardware without BF16 or ZeRO-style sharding — neither of which is
-implemented.
+Engine observation: at 600M, 16·N is 9.84 GiB. A single 8 GiB card only fits because the trainer can
+place AdamW moments (and optionally weights) in pinned host RAM and shard layers across visible
+GPUs (`22d99c4`). The measured 600M gate ran at batch 1 × 4 on one 8 GiB GTX 1080 with 5.04 GiB of
+moments in RAM; weights and gradients stayed on the device (2.52 GiB each). The same shape runs at
+0.31 steps/s, of which 2.88 s is the offloaded optimizer. A full-size batch, two-GPU 600M and
+training-batch step time are still unmeasured.
 
 ### 5.2 DeltaNet adjoint history (the dominant activation)
 

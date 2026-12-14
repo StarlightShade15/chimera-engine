@@ -2,7 +2,17 @@
 
 The CUDA trainer supports synchronous training across visible GPUs on one host. The
 instructions below target two GTX 1080 cards. The Windows build compiled for `sm_61`.
-Throughput, training parity and peak VRAM on the rental still need hardware measurements.
+Measured on 2026-12-14 on two GTX 1080 8 GiB cards (CUDA 12.8, 15 GiB host RAM), at 6M
+with batch 4 x 32, micro-batch 1, sequence 32, recompute and no offload:
+
+- `--check`: PASS, loss relative error 9e-8, worst gradient relative error 7.2e-6.
+- 60-step run: 17.66 steps/s (range per 10-step report 2,418-2,485 tok/s); a 100-step
+  run printed 18.2 steps/s. Checkpoint save at step 30 and 60, and resume to 120, worked.
+- 600M one-step `--check` on one of the cards (batch 1 x 4, moments offloaded): PASS, loss
+  relative error 8e-8, worst gradient relative error 3.4e-5. Two steps took 6.47 s
+  (0.31 steps/s): forward 26-28 ms, backward 0.31-0.34 s, optimizer 2.88 s. The optimizer
+  is dominated by host-offloaded moments at this tiny batch; step time at a real training
+  batch is still unmeasured.
 Earlier single-card benchmarks in the README predate this change.
 
 ## Build on Linux

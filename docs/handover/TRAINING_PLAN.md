@@ -3,7 +3,7 @@
 **Scope:** what the model is trained on, how, with which hyperparameters, what was actually run,
 what the numbers mean, and what the next run should be. Anything not yet decided is marked
 **UNKNOWN — REQUIRES DECISION** or labelled **recommendation**.
-**Code state described:** commit `b486391`.
+**Code state described:** commit `52d0934`, tests 2,128 / 0 failures.
 **Evidence:** `README.md` measured sections, `tools/chimera_train.cpp`,
 `tools/chimera_gpu_train.cpp`, `src/train/*`, `src/data/*`, `configs/*.json`, and the recorded
 run notes for the rented Titan X (reproduced below with their arithmetic checked).
@@ -17,10 +17,10 @@ run notes for the rented Titan X (reproduced below with their arithmetic checked
 | CPU smoke | 1M, byte tokenizer | synthetic | 8 | loss 6.93 → 1.21 | workstation |
 | CPU text smoke | 6M, byte tokenizer | TinyStories slice | short | ~50 tok/s, loss ~4.8 | workstation |
 | **6M BPE pretrain** | **6M, BPE 4096** | **TinyStories 200 MB** | **30,000** | **loss 8.27 → ~4.7–4.9, undertrained** | **Titan X 11 GiB** |
-| 600M | 660M | — | 0 | never instantiated for training | — |
+| 600M | 660M | TinyStories (ids) | 0 | one-step `--check` PASS on one 8 GiB GTX 1080 (loss rel 8e-8); never trained | rented #3 |
 
-The only pretraining run of record is the 6M BPE run. Everything else is a smoke test. No
-fine-tuning, instruction tuning or preference optimisation has ever been run.
+The only pretraining run of record is the 6M BPE run. Everything else is a smoke test or a parity
+gate. No fine-tuning, instruction tuning or preference optimisation has ever been run.
 
 ---
 
@@ -79,7 +79,8 @@ What does exist:
 
 - `BpeTokenizer::pretokenize_words` deduplicates **words for pair counting**, not documents;
 - `TextCorpus` windows the flat token stream, with no notion of documents;
-- `TokenDataset` has a validation split and source weights, but is not wired into either trainer.
+- `TokenDataset` has a validation split and source weights, but it is not wired into either
+  trainer (the CLIs accept raw CTOK shards via `--shard`, not this wrapper).
 
 For TinyStories this is acceptable because the corpus is already synthetic and short. For any
 real corpus, filtering is a prerequisite, not an optimisation.
@@ -131,8 +132,25 @@ Measured: 45,845,582 tokens from a 200 MB corpus; 4.37 bytes/token.
 - GPU BPE training is capped at **vocabulary 4,096** (dense `vocab²` histogram). Above that it
   falls back to the host trainer. The 600M config uses **64,000**, so its tokenizer must be
   trained on the CPU (or the kernel must change to a sparse histogram).
-- BPE **encoding** is host-only.
-- `max_vocabulary_size = 65536` in `BpeTokenizer`.
+- ByteGram training is **CPU-only** at any vocabulary up to 65,536, so it is a host-side route to a
+  64k tokenizer. The blob it writes loads in both trainers.
+- BPE and ByteGram **encoding** is host-only.
+- `max_vocabulary_size = 65536` in both learned tokenizers.
+
+### 4.4 ByteGram alternative (ported from ByteLevelTokenizer)
+
+`ByteGramTokenizer` has two CPU modes, both preserving every byte (no corpus cleaning):
+
+| Method | Pieces | Selection | Held-out bytes/token (2 MiB, vocab 4096) |
+|---|---|---|---:|
+| `bytegram-word` | up to 16 bytes, word-aware | frequent words first, then realized savings | 4.4509 |
+| `bytegram` | 2–6 bytes | `count × log(length)`, reranked by realized savings | 4.0664 |
+| BPE `word` (reference) | merges | pair frequency | 4.3421 |
+
+Training times on the same 2 MiB: 0.30 s, 0.71 s and 6.70 s respectively, single CPU thread. The
+`bytegram` mode compresses best but produces 6-byte pieces; `bytegram-word` pieces are more
+word-shaped. Neither has been used for a training run of record yet, and no 64k table has been
+trained on the full corpus.
 
 ---
 
@@ -485,8 +503,8 @@ Success criterion  final loss < 4.0 and a visible downward slope in the last 5,0
 If the loss still flattens at ~4.5, the issue is capacity or data, and the next change should be
 6M → 20–30M parameters at the same token budget, not more steps.
 
-**Prerequisite:** the GPU trainer needs an LR schedule. Until it has one, this experiment cannot
-be run as specified.
+**Prerequisite:** the GPU trainer's schedule flags exist (`--schedule cosine --warmup 500
+--min-lr 3e-5`), so this experiment can now be run as specified; it has not been run.
 
 ---
 
@@ -495,26 +513,32 @@ be run as specified.
 This is the sequence the repository supports, not a schedule:
 
 1. **Tokenizer at 64,000 on the host.** GPU BPE tops out at 4,096. Expect minutes to hours on
-   200 MB with the `word` method; `stream` is not viable.
-2. **A card with ≥ 16 GiB, 24 GiB preferred.** 9.84 GiB of state plus activations and workspace
-   does not fit 8 GiB.
-3. **`--check` at 600M.** One step on the tape and the device from identical weights. The CPU tape
-   at 660M needs roughly 2.46 GiB of parameters plus tape nodes and gradients — a 32 GB host.
-   This gate may be the practical blocker; if it cannot run, the GPU path is unverified for that
-   geometry and must not be trained.
+   200 MB with the `word` method; `stream` is not viable. ByteGram `bytegram-word` is a faster
+   host-side alternative (0.3 s for 2 MiB in the local comparison).
+2. **An 8 GiB card is enough for the gate, not yet for a run.** 9.84 GiB of state plus activations
+   and workspace fits one 8 GiB card only with `--offload-optimizer`/`--auto-offload`; the measured
+   gate placed 5.04 GiB of moments in RAM. Two cards via `--devices 0,1` are the intended training
+   configuration. A 24 GiB card removes the offload entirely.
+3. **`--check` at 600M.** One step on the tape and the device from identical weights. This **has
+   now run**: PASS at batch 1 × 4 on one GTX 1080 with a 15 GiB host. Re-run at the intended batch
+   and on two GPUs before training.
 4. **Long-range blocks are unreachable at this context.** At 2,048 tokens, blocks 16, 32 and 48
    (positions 2,048 / 4,096 / 6,144) are never visible to a query: each needs t ≥ block_start + 512.
    Training at 2,048 trains only block 0 and the local window. If the 8,192 target context is the
    goal, either train at a longer sequence or make the blocks relative to the query (Q15 in
    `DECISIONS_AND_OPEN_QUESTIONS.md`). Do not assume the long-range mechanism is being learned.
 5. **A short 600M smoke run** (100 steps, batch 2 × 32) to measure step time and arena use before
-   committing to a long run.
-6. **BF16 or sharding** if the card is below 16 GiB. Neither exists in the engine today.
+   committing to a long run. **Not yet done.** One step at batch 1 × 4 was measured on one GTX 1080
+   with offloaded moments: 3.23 s/step, of which 2.88 s is the optimizer and 0.34 s the backward.
+   That shape says little about a training batch, where the optimizer cost is amortised over more
+   tokens.
+6. **BF16 does not exist.** Sharding and host offload are the implemented answer for cards below
+   16 GiB.
 7. **A data pipeline at scale.** TinyStories is a 6M-model corpus; 600M needs tens of billions of
    tokens and a filtered, deduplicated corpus. Nothing in the repository provides that.
 
-600M has never been forward-executed on a GPU. The parameter registry and a 4-token CPU forward
-are the only evidence that the geometry instantiates.
+600M has now been forward-executed on a GPU and passed the parity gate, and a tiny-batch step time
+is measured, but it has no training run and no step time at a training batch.
 
 ---
 
@@ -543,15 +567,18 @@ the current cross-entropy signature can express (`ignore_index`).
 | Workstation | none | — | — | 12 hardware threads, MinGW GCC 16.2 | build, tests, CPU benchmarks |
 | Rented #1 | GTX 1080 | 8 GiB | 20 | — | kernel development, batch sweep, first 6M runs |
 | Rented #2 | Titan X (Pascal) | 11 GiB | 28 | 4 vCPU, Ubuntu 24.04 | BPE + the 30k-step 6M run |
+| Rented #3 | 2× GTX 1080 | 8 GiB each | 20 each | 4 vCPU, 15 GiB RAM, Ubuntu 24.04 | two-GPU parity + 100-step run, 600M gate |
 
-Both rented cards are sm_61. The Titan X instance has been deleted; no GPU is currently attached.
+All rented cards are sm_61. Rented #3 shipped CUDA 13.0, which cannot compile Pascal; CUDA 12.8
+was installed from the NVIDIA apt repository.
 
 ### 16.2 Vast.ai configuration preferences (as used)
 
-- One GPU, not a multi-GPU host.
+- Two GPUs on one host are supported and measured (synchronous sharding, one checkpoint). More
+  cards help only if they fit the host RAM for offload; there is no multi-node path.
 - CUDA **12.8** image or an image where 12.8 can be installed; CUDA 13 cannot compile Pascal.
 - 4 vCPU is enough for the trainer (it is GPU-bound) but slow for BPE and corpus encoding.
-- 16 GB system RAM is comfortable for a 6M run; 600M needs 32 GB+.
+- 16 GB system RAM is comfortable for a 6M run; the 600M gate used 15 GiB with moment offload.
 - 40 GB disk is enough for the corpus, tokenizer, cache and a 6M checkpoint; 600M checkpoints are
   7.4 GiB each, so budget 100 GB.
 - Do not rely on the provider's bootstrap `apt-get`: it can hold the dpkg lock for hours. A
@@ -561,12 +588,12 @@ Both rented cards are sm_61. The Titan X instance has been deleted; no GPU is cu
 
 | Tier | GPU | VRAM | Host RAM | Disk | What it runs |
 |---|---|---:|---:|---:|---|
-| Minimum | GTX 1080 / Titan X, sm_61 | 8–11 GiB | 8–16 GB | 40 GB | 6M training, BPE, probes |
-| Recommended | RTX 3090 / A5000, sm_86 | 24 GiB | 32 GB | 100 GB | 6M comfortably, 600M smoke |
+| Minimum | GTX 1080 / Titan X, sm_61 | 8–11 GiB | 8–16 GB | 40 GB | 6M training, BPE, probes; 600M one-step gate with offload |
+| Recommended | 2× GTX 1080 / RTX 3090 / A5000, sm_61/86 | 8–24 GiB | 16–32 GB | 100 GB | 6M comfortably, 600M gate and short smoke |
 | Ideal | A100 / H100 | 40–80 GiB | 64 GB+ | 500 GB | 600M with headroom (still FP32, no BF16 path) |
 
-The engine has no multi-GPU or sharded path, so a bigger single card is worth more than more
-cards.
+The engine's multi-GPU path is single-host only, so two cards are worth more than one for a 600M
+run, but a bigger single card remains simpler than more cards.
 
 ---
 
@@ -582,7 +609,7 @@ cards.
 | Block-buffered logs | long silence then a burst | `stdbuf -oL` |
 | `pkill` misses the trainer | process survives | `pkill -f chimera_gpu_train` (names truncate at 15 chars) |
 | `--verify` on the full corpus with `stream` | hours of runtime | verify on 32 MB with `word` |
-| OOM at 600M | allocation failure before step 1 | 16 GiB minimum, 24 GiB preferred; no BF16 exists |
+| OOM at 600M | allocation failure before step 1 | 16 GiB minimum without offload; `--auto-offload --offload-optimizer` fits an 8 GiB card (measured at batch 1 × 4) |
 
 ---
 
@@ -593,11 +620,14 @@ cards.
 2. **Training context.** Config says 64, run used 128. Decide the intended value and enforce it.
 3. **Sequence length for the next run.** 128 exercises block 4 only in the last quarter; 256–512
    would exercise the sparse pattern properly but costs memory.
-4. **GPU LR schedule.** Needed before any further pretraining claim. Not implemented.
+4. **GPU LR schedule.** Implemented (`--schedule`, `--warmup`, `--min-lr`); the curve to use is
+   still the recommendation in §6.3, not a decision.
 5. **Validation split.** Needed to distinguish overfitting from undertraining. Not implemented.
 6. **Batch sweep after the attention rewrite.** The “batch 10 is optimal” result predates the
-   three-pass backward. Re-measure.
-7. **Vocabulary size for a larger model.** 64,000 is the 600M spec, but the GPU BPE cannot build
-   it. Decide whether to train it on the host or extend the kernel.
+   three-pass backward. Re-measure. The two-GPU run at batch 4 × 32 with one row per GPU per pass
+   gives a starting point, not an optimum.
+7. **Vocabulary size for a larger model.** 64,000 is the 600M spec. ByteGram trains on the host
+   at that size; GPU BPE still cannot build it. Decide whether the 64k tokenizer should be BPE,
+   ByteGram word, or ByteGram base, and whether to extend the GPU kernel.
 8. **Weight decay.** 0.0 was used; whether that is right at 6M is untested.
 9. **Data for 600M.** Not selected. **UNKNOWN — REQUIRES DECISION.**

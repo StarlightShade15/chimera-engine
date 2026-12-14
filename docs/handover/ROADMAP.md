@@ -2,7 +2,7 @@
 
 **Scope:** the engineering path from the current state to a production-capable Chimera engine, with
 deliverables, dependencies, tests, acceptance criteria and blockers for every stage.
-**Code state:** commit `b486391`, tests 2,104 / 0 failures.
+**Code state:** commit `52d0934`, tests 2,128 / 0 failures.
 **Rule:** a stage is complete only when its acceptance test runs and passes on the target
 hardware. A design document is not completion.
 
@@ -14,18 +14,18 @@ hardware. A design document is not completion.
 |---|---|---|---|
 | 1 | Architecture validation | **DONE** | `ChimeraConfig::validate`, 660,329,035-parameter registry, 4-token CPU forward at 600M |
 | 2 | Parameter and tensor verification | **DONE** | analytic ledger == instantiated registry, 332 tensors, tests |
-| 3 | Tokenizer implementation | **DONE with limits** | byte + BPE `word`/`stream`, CPU + GPU; GPU capped at vocab 4096; encode is host-only |
+| 3 | Tokenizer implementation | **DONE with limits** | byte + BPE `word`/`stream` on CPU + GPU; ByteGram `bytegram`/`bytegram-word` on CPU; GPU BPE capped at vocab 4096; encode is host-only |
 | 4 | Model implementation | **DONE on CPU + device trainer** | all components forward/backward; no inference kernels |
-| 5 | Forward-pass correctness | **DONE at 1M/6M, partial at 600M** | finite differences, parity gate, causality; 600M only registry + 4-token CPU |
+| 5 | Forward-pass correctness | **DONE at 1M/6M/600M** | finite differences, parity gate, causality; 600M one-step `--check` PASS on one 8 GiB GTX 1080 |
 | 6 | CPU inference | **DONE** | `chimera_generate`, ~350–480 tok/s at 6M, KV cache, profiling |
 | 7 | GPU inference | **NOT STARTED** | no decode kernels; trainer only |
 | 8 | Engram implementation | **DONE in training and CPU inference** | hashed lookup, project, gate, scatter-add; GPU decode lookup missing |
 | 9 | Hybrid attention implementation | **DONE** | DeltaNet + sparse GQA on both paths; fixed historical blocks |
-| 10 | Training pipeline | **DONE for 6M, with gaps** | no GPU LR schedule, no validation, no CTOK CLI, no BF16 |
+| 10 | Training pipeline | **DONE for 6M, with gaps** | schedules, sharding, offload, replay on GPU; no validation split, no TokenShard CLI, no BF16 |
 | 11 | Small-scale training experiments | **PARTIAL** | one 30k-step 6M run; no ablations; undertrained |
 | 12 | Full pretraining | **NOT STARTED** | 600M never trained |
 | 13 | Instruction tuning | **NOT STARTED** | no SFT, no chat format, no preference optimisation |
-| 14 | Optimization and benchmarking | **ONGOING** | CPU decode 2.6×; CUDA rewrites unmeasured on the latest commits |
+| 14 | Optimization and benchmarking | **ONGOING** | CPU decode 2.6×; 6M two-GPU 17.7–18.2 steps/s; per-commit CUDA profiles still missing |
 | 15 | Production-ready inference API | **NOT STARTED** | no HTTP, OpenAI API, batching or client |
 
 The repository's own eight milestones (`docs/architecture.md`) map onto these: M1 tensor core →
@@ -69,16 +69,19 @@ production → stage 15.
 ### Stage 3 — Tokenizer implementation
 
 - **Status:** done, with explicit limits.
-- **Deliverables:** byte tokenizer; BPE with `word` and `stream` methods on CPU and GPU; blob
-  format; corpus cache; parallel exact encoding; `tokens_avoid`.
+- **Deliverables:** byte tokenizer; BPE with `word` and `stream` methods on CPU and GPU; ByteGram
+  `bytegram` / `bytegram-word` on CPU; `LearnedTokenizer` dispatch; blob format; corpus cache;
+  parallel exact encoding; `tokens_avoid`.
 - **Dependencies:** Stage 1 only for vocabulary size.
-- **Tests:** `bpe_tokenizer`, `byte_tokenizer_and_text_corpus`; round trip of arbitrary bytes;
-  GPU-vs-CPU blob identity on 32 MB; cache invalidation on tokenizer or size change.
+- **Tests:** `bpe_tokenizer`, `byte_tokenizer_and_text_corpus`, `test_bytegram_tokenizer`; round
+  trip of arbitrary bytes; GPU-vs-CPU blob identity on 32 MB; cache invalidation on tokenizer or
+  size change; malformed-blob rejection.
 - **Acceptance:** `decode(encode(x)) == x` for adversarial byte strings; GPU and CPU learn the
   same table; 200 MB corpus encodes in one pass and reloads from cache in milliseconds.
-- **Blockers:** none for vocab ≤ 4096.
+- **Blockers:** none for vocab ≤ 4096 on GPU or any vocab ≤ 65,536 on the host.
 - **Open work:**
   - GPU BPE above vocab 4,096 (dense `vocab²` histogram) — needed for the 600M vocabulary.
+  - ByteGram training on the GPU (currently CPU-only; the blob loads on both sides).
   - GPU-side BPE **encoding** (currently host-only).
   - Streaming/incremental encoding for interactive use (currently whole-string).
 
@@ -98,7 +101,7 @@ production → stage 15.
 
 ### Stage 5 — Forward-pass correctness
 
-- **Status:** done at 1M and 6M; partial at 600M.
+- **Status:** done at 1M, 6M and 600M.
 - **Deliverables:** independent scalar references for DeltaNet and Engram; causality test;
   finite-difference gradient check over 32 parameters; CPU-vs-GPU `--check`.
 - **Dependencies:** Stage 4.
@@ -107,10 +110,10 @@ production → stage 15.
   `trainable_gradient_check`, `--check`.
 - **Acceptance:** future tokens cannot change an earlier output; worst gradient error ≤ 2e-3
   relative; 1M loss matches to printed precision.
-- **Blockers:** 600M `--check` needs a 32 GB host for the CPU tape and a ≥ 16 GiB card. Not yet
-  attempted.
-- **Open work:** a 600M parity run, even one step at batch 1 × 8, is the next correctness
-  milestone after the 6M schedule experiment.
+- **Blockers:** none. The 600M gate ran on a 15 GiB host with the CPU tape and one 8 GiB GTX 1080,
+  batch 1 × 4, moments in host RAM.
+- **Open work:** re-run the 600M gate at a larger batch and on two GPUs. One 600M step at batch
+  1 × 4 is measured (0.31 steps/s, optimizer-dominated); training-batch step time is not.
 
 ### Stage 6 — CPU inference
 
@@ -195,14 +198,15 @@ production → stage 15.
   non-finite group is discarded without poisoning weights.
 - **Blockers:** none.
 - **Open work, in priority order:**
-  1. **GPU LR schedule** (constant/linear/cosine + warmup) — blocks the next pretraining run.
-  2. **Validation split and val loss** — blocks any overfit/underfit conclusion.
-  3. Enforce `sequence ≤ context_length` or remove the field's ambiguity.
-  4. `TokenShard`/`TokenDataset` in the CLI (mixtures, validation).
-  5. Gradient checkpointing / recompute to cut the arena.
-  6. BF16 with FP32 master weights — prerequisite for 600M on < 24 GiB.
-  7. Per-group optimizer settings (Engram vs backbone).
-  8. Distributed data parallel — only after single-GPU 600M works.
+  1. **Validation split and val loss** — blocks any overfit/underfit conclusion.
+  2. Enforce `sequence ≤ context_length` or remove the field's ambiguity.
+  3. `TokenShard`/`TokenDataset` in the CLI (mixtures, validation).
+  4. BF16 with FP32 master weights — prerequisite for 600M on < 24 GiB.
+  5. Per-group optimizer settings (Engram vs backbone).
+  6. Multi-node data parallel — single-host sharding exists in `22d99c4`.
+- **Done since the first roadmap draft:** GPU schedules (`--schedule`, `--warmup`, `--min-lr`),
+  synchronous 1–2 GPU sharding (`--devices`, `--micro-batch`), host offload and activation
+  policies, checkpoint replay, `--checkpoint-layers` on the CPU trainer.
 
 ### Stage 11 — Small-scale training experiments
 
@@ -231,10 +235,10 @@ production → stage 15.
 - **Acceptance:** loss decreases monotonically over the first 1,000 steps; no non-finite skips
   beyond an agreed budget; checkpoint resume works across machines.
 - **Blockers:**
-  - no BF16/sharding (9.84 GiB of state alone);
-  - no 64k tokenizer on GPU;
+  - no BF16 (9.84 GiB of state alone; two-GPU sharding and host offload are the current answer);
+  - no 64k tokenizer on GPU (ByteGram trains on the host up to 65,536 ids);
   - no corpus selected;
-  - no 600M `--check` has ever run.
+  - 600M has one `--check` PASS but no step-time measurement.
 - **Do not start** before the 6M loss problem is understood. A 600M run that plateaus for the same
   reason wastes the rent.
 
@@ -261,10 +265,12 @@ production → stage 15.
   hardware and the shape.
 - **Done so far:** CPU decode 105 → 345–480 tok/s (2.6–4.5×); DeltaNet 2.8× on the 1080;
   attention backward atomics removed (27,750 tok/s at batch 10); BPE 17.7× GPU vs CPU; fused and
-  double-buffered DeltaNet kernels.
-- **Blockers:** the three latest CUDA commits (`d17cd0a`, `5f4e214`, `c34ee29`) have **no GPU
-  timing**. They are correctness-verified with the host emulator only. Re-measure on the next
-  card before quoting any speedup.
+  double-buffered DeltaNet kernels; 6M two-GPU 17.66–18.2 steps/s (2,418–2,485 tok/s) on 2× GTX 1080;
+600M batch 1 × 4 step measured at 0.31 steps/s with offloaded moments.
+- **Blockers:** `22d99c4` has parity and one 100-step timing on two 1080s; the three earlier CUDA
+  commits (`d17cd0a`, `5f4e214`, `c34ee29`) were never re-profiled individually, so per-section
+  before/after numbers for them are still missing. Re-measure on the next card before quoting any
+  speedup.
 - **Next targets, in order of measured cost:**
   1. DeltaNet backward (largest section in every profile);
   2. attention backward (21% at the last measured shape);
@@ -291,14 +297,13 @@ production → stage 15.
 ## 3. Critical path
 
 ```
-GPU LR schedule ─┐
-validation split ─┴→ 6M schedule experiment → capacity experiment → 30M model
+validation split ───→ 6M schedule experiment → capacity experiment → 30M model
                                                                     │
-64k tokenizer (host) ───────────────────────────────────────────────┤
-BF16 or 24 GiB card ────────────────────────────────────────────────┤
-600M --check ───────────────────────────────────────────────────────┴→ 600M pretrain
-                                                                         │
-GPU decode kernels ──────────────────────────────────────────────→ batched server → API
+64k tokenizer (host, ByteGram or BPE) ──────────────────────────────┤
+BF16 or two-GPU sharding/offload ───────────────────────────────────┤
+600M step-time smoke ───────────────────────────────────────────────┴→ 600M pretrain
+                                                                       │
+GPU decode kernels ─────────────────────────────────────────────→ batched server → API
 ```
 
 Two independent tracks:
@@ -315,18 +320,18 @@ tail is unexplained and every larger run inherits the same configuration.
 
 | # | Action | Size | Acceptance |
 |---|---|---|---|
-| 1 | Add `--lr-schedule`, `--lr-min`, `--warmup`, `--schedule-steps` to `chimera_gpu_train` | S | `--check` still PASS; a 100-step run with cosine shows a decreasing LR in the log |
+| 1 | ~~Add `--lr-schedule`, `--lr-min`, `--warmup` to `chimera_gpu_train`~~ **DONE** (`--schedule`, `--min-lr`, `--warmup`) | S | `--check` still PASS; a 100-step run with cosine shows a decreasing LR in the log |
 | 2 | Add a held-out split and validation loss | S | val loss printed every N steps; deterministic across resume |
 | 3 | Re-run 6M with cosine 60k | M | final loss < 4.0 and a downward slope in the last 5k steps |
 | 4 | Re-sweep batch 12/16/20/24 with `--arena-mb 2048` | M | a measured optimum on the current kernels |
-| 5 | Measure the three unmeasured CUDA commits | S | `--profile` before/after at one fixed shape |
+| 5 | Profile the three earlier CUDA commits at one fixed shape | S | `--profile` before/after; `22d99c4` already has one 100-step timing |
 | 6 | Train the 64k tokenizer on the host and record the ratio | M | blob loads; 600M config forward accepts the ids |
 | 7 | Wire `inference::Sampler` into `chimera_generate` | S | top-p and penalties exposed on the CLI; greedy unchanged |
 | 8 | Implement GPU decode + logits parity test | L | 64 greedy tokens identical to CPU at 6M |
-| 9 | Decide the 600M correctness gate (32 GB host tape vs a narrower check) | S | a written decision and a runnable command |
-| 10 | Fix the documentation drift (`context_length`, stale README claims, `text.hpp` comment) | S | every statement matches the code |
+| 9 | ~~Decide the 600M correctness gate~~ **DONE**: full tape + one card, PASS at batch 1 × 4 | S | result recorded in `MASTER_PROJECT_SUMMARY.md` §7 |
+| 10 | Fix the documentation drift (`context_length`, stale claims, tokenizer docs) | S | every statement matches the code |
 
-Items 1–2 are prerequisites for anything that claims “converged”. Item 8 is the largest single
+Item 2 is the prerequisite for anything that claims “converged”. Item 8 is the largest single
 piece of new code.
 
 ---

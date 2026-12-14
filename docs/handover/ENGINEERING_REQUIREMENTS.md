@@ -2,7 +2,7 @@
 
 **Scope:** what the C++ engine is required to be, what it is, how each part works, how it is
 built and verified, and what is still missing.
-**Code state described:** commit `b486391`.
+**Code state described:** commit `52d0934`, tests 2,128 / 0 failures.
 **Evidence:** every behavioural claim below is tied to a file, a header or a commit. Nothing in
 this document is a plan presented as an implementation.
 
@@ -55,13 +55,15 @@ These are treated as acceptance criteria, not preferences.
 | Chimera forward (all components) | yes | yes (trainer) | done |
 | Chimera backward | yes (tape) | yes (hand-written kernels) | done |
 | AdamW, clipping, non-finite recovery | yes | yes | done |
-| Learning-rate schedule (constant/linear/cosine + warmup) | yes | **no** | gap |
+| Learning-rate schedule (constant/linear/cosine + warmup) | yes | yes | done (`22d99c4`) |
 | Byte tokenizer | yes | n/a | done |
 | BPE trainer, `word` method | yes | yes, vocab ≤ 4096 | done |
 | BPE trainer, `stream` method | yes | yes, vocab ≤ 4096 | done |
-| BPE encode (inference/training corpus) | yes | no | gap |
+| ByteGram trainer, `bytegram` / `bytegram-word` | yes | **no** | CPU-only; resulting blob loads on both |
+| BPE / ByteGram encode (inference/training corpus) | yes | no | gap |
 | Corpus id cache | yes | shared via `TextCorpus` | done |
 | Checkpoint save/load/resume | yes | yes | done |
+| Checkpoint replay / activation recompute | yes (`--checkpoint-layers`) | yes (`--activations keep|recompute|host`) | done |
 | KV cache (FP32 ring buffer) | yes | **no** | gap |
 | Streaming single-sequence generation | yes | **no** | gap |
 | Batched inference, continuous batching | no | no | gap |
@@ -72,9 +74,10 @@ These are treated as acceptance criteria, not preferences.
 | HTTP / OpenAI-compatible server | no | no | gap |
 | Python client bindings | no | no | gap |
 | AMD GPU | no | no | not planned in code |
-| BF16 / FP16 compute | no | no | gap |
-| Distributed / multi-GPU | no | no | gap |
-| Gradient checkpointing (recompute) | no | no | gap (history retained instead) |
+| BF16 / FP16 compute | no | no | gap (replay storage may be fp16/bf16; compute is FP32) |
+| Distributed / multi-GPU | no | yes (single host, synchronous sharding, no NCCL) | done, parity PASS on 2× GTX 1080 |
+| Host offload (optimizer moments / weights) | n/a | yes (pinned RAM, optional int8 moments) | done, 600M gate PASS |
+| Gradient checkpointing (recompute) | yes | yes | done; see `TRAINING_PLAN.md` §13 |
 
 “Gap” means unimplemented and named as such. It does not mean half-built.
 
@@ -100,7 +103,7 @@ These are treated as acceptance criteria, not preferences.
 | Target | Type | Links | Purpose |
 |---|---|---|---|
 | `chimera_core` | static lib | — | tensor, backend, autograd, model, training, data, checkpoint, quantization |
-| `chimera_tests` | exe | core | 2,104 checks |
+| `chimera_tests` | exe | core | 2,128 checks |
 | `chimera_cpu_bench` | exe | core | GEMM microbenchmark |
 | `chimera_train` | exe | core | CPU training CLI |
 | `chimera_generate` | exe | core | CPU streaming generation |
@@ -456,7 +459,8 @@ State is serialisable (`AdamWSnapshot`) and checkpointed.
 from the **absolute** step, so a resumed run reproduces exactly the rate the uninterrupted run
 would have used. `--lr-min`, `--warmup`, `--lr-schedule` expose it on the CPU CLI.
 
-The GPU trainer has **no** schedule (§19, item 3).
+The GPU trainer reuses the same `ScheduleConfig` (`--schedule`, `--warmup`, `--min-lr`); decay is
+anchored to the absolute optimizer step, so a resume continues the same curve.
 
 ### 10.4 CLI (`chimera_train`)
 
@@ -465,12 +469,15 @@ The GPU trainer has **no** schedule (§19, item 3).
 --lr F --lr-schedule constant|linear|cosine --lr-min F --warmup N
 --weight-decay F --clip F --alphabet N --seed N --log-interval N
 --data path --tokenizer path --checkpoint path --checkpoint-every N
+--shard path --shard-weight F --checkpoint-layers
 --parameter-budget-mb N --dry-run --save --resume
 ```
 
 `--dry-run` instantiates the model and prints the ledger without training. `--save`/`--resume`
-use `--checkpoint`. `--data` accepts a text file with either the byte tokenizer (default) or a
-BPE blob via `--tokenizer`.
+use `--checkpoint`. `--data` accepts a text file tokenized by the byte tokenizer (default) or by a
+learned blob (`BpeTokenizer` or `ByteGramTokenizer`) via `--tokenizer`; `--shard` reads a
+memory-mapped CTOK shard instead. `--checkpoint-layers` replays layer inputs from the checkpoint
+instead of retaining the whole activation history.
 
 ---
 
@@ -508,18 +515,26 @@ parameter_names(), zero_gradients()
 ```
 
 `CudaTrainConfig` carries geometry, batch, sequence, AdamW hyperparameters, clip, seed,
-`arena_bytes` (default 1 GiB) and `profile_sections`.
+`arena_bytes`, `profile_sections`, plus the planner fields added in `22d99c4`: `devices`,
+`micro_batch`, `device_budget`, `host_budget`, `activations` (`auto|keep|recompute|host`),
+`checkpoint_storage` (`fp32|fp16|bf16` replay), `auto_offload`, `offload_optimizer`,
+`offload_weights` and `compress_moments` (int8 host moments).
 
 A step uploads ids/targets once, runs every section on device, and downloads one loss scalar and
 one gradient-norm scalar.
 
+With more than one device the trainer shards layers across GPUs in one process: each layer tensor
+has one owner, embeddings/Engram/controller/final norm are replicated, two staging slots prefetch
+the next layer, gradients stay resident on every GPU and the owner reduces them with bounded
+transfers. There is no NCCL and no multi-node path. See `docs/multi-gpu.md`.
+
 ### 11.4 Kernel inventory
 
-Declared in `src/train/cuda_trainer.cu` (53 functions, 38 `__global__`):
+Declared in `src/train/cuda_trainer.cu` (53 functions, 33 `__global__`):
 
 | Group | Kernels |
 |---|---|
-| utility | `zero_kernel`, `scale_kernel` |
+| utility | `sum_chunk`, `checkpoint_convert`, `zero_kernel`, `scale_kernel` |
 | embedding / Engram | `embed_gather_kernel`, `embed_scatter_kernel`, `feature_gather_kernel`, `feature_scatter_kernel` |
 | norm / activation | `rmsnorm_forward_kernel`, `rmsnorm_backward_kernel`, `silu_forward_kernel`, `silu_backward_kernel`, `multiply_forward_kernel`, `multiply_backward_kernel` |
 | loss | `xent_forward_kernel` |
@@ -584,7 +599,7 @@ few ms per step and is a diagnostic, not a run mode.
 ### 12.1 Byte tokenizer
 
 `ByteTokenizer`: id = byte value, vocabulary 256, exact round trip for arbitrary UTF-8 (including
-invalid sequences). Used when no BPE blob is supplied.
+invalid sequences). Used when no learned-tokenizer blob is supplied.
 
 ### 12.2 BPE
 
@@ -610,12 +625,45 @@ Both round-trip exactly. The tables differ on corpora with spaces; that is expec
 `TextCorpus` to cut parallel encoding; this is **exact** only because no learned token contains a
 newline, which is asserted before the parallel path is taken.
 
+### 12.2b ByteGram (port of the owner's ByteLevelTokenizer)
+
+`ByteGramTokenizer` (`include/chimera/data/bytegram.hpp`), commit `52d0934`. Two CPU training modes;
+both produce blobs that the CPU and CUDA trainers load through `--tokenizer`.
+
+- ids 0–255 are raw bytes; learned pieces start at 256, maximum vocabulary 65,536.
+- Encoding is greedy longest match over a sparse byte trie, so `decode(encode(x)) == x` for arbitrary
+  bytes, including invalid UTF-8. Case, `<unk>`, `@-@` and newlines are preserved; the Python
+  script's corpus cleaning (lowercase, strip markers, normalise en dash) is deliberately **not**
+  applied — it is a data-pipeline decision, and lowercasing is lossy.
+- `bytegram` scores every 2–6-byte n-gram by `count × log(length)`, keeps the best
+  `(wanted·8+4)/5` candidates in a bounded min-heap, then re-segments the corpus with those
+  candidates and reranks by **realized savings** `hits × (length − 1)`. The rerank is required:
+  overlapping n-grams have high raw counts but lose every longest match to a longer neighbour.
+- `bytegram-word` takes unique words (the same pre-tokenizer as BPE `word`), learns stems up to 16
+  bytes, gives up to half the budget to frequent whole words and the rest to realized savings,
+  re-segmenting after each group of at most 128 additions.
+- Tie-breaks are deterministic: higher score, longer piece, earlier first occurrence.
+- Blob: `chimera-bytegram <1|2>` then a piece count and one piece per line — version 1 packs the
+  bytes big-endian into a decimal integer, version 2 writes hex. `LearnedTokenizer::from_blob`
+  dispatches on the prefix (`chimera-bytegram` vs BPE); malformed blobs throw `invalid_argument`.
+
+Measured locally on TinyStories (2 MiB train, 2 MiB held-out, vocabulary 4,096):
+
+| Method | Train time | Held-out bytes/token |
+|---|---:|---:|
+| `bytegram-word` | 0.30 s | 4.4509 |
+| BPE `word` | 6.70 s | 4.3421 |
+| `bytegram` | 0.71 s | 4.0664 |
+
+GPU training of ByteGram vocabularies is **not implemented**; the tokenizer trainer is CPU-only.
+The resulting blob is accepted by both trainers and by `chimera_generate`.
+
 ### 12.3 Corpus
 
 `TextCorpus`:
 
 - `from_file(path)` — byte tokenized;
-- `from_file(path, tokenizer)` — BPE tokenized;
+- `from_file(path, tokenizer)` — tokenized by a `LearnedTokenizer` (BPE or ByteGram);
 - `from_file_cached(path, tokenizer, stride, cache)` — ids cached at `cache` with a header
   (magic + tokenizer hash + source byte count); a mismatch or truncation re-encodes and rewrites;
 - `window(example, length)` — up to `length+1` ids, truncated at EOF;
@@ -631,14 +679,17 @@ Parallel corpus encoding cuts at newlines and runs on all cores. Measured on the
 - `TokenShard` — 32-byte header (`CTOK`, version 1, encoding 1, count, vocabulary, reserved,
   FNV-1a checksum) + int32 ids, memory-mapped read-only.
 - `TokenDataset` — fixed-length windows over one or more shards, oversampling weights,
-  validation split, deterministic shuffle. **Not wired into either training CLI.**
+  validation split, deterministic shuffle. **Library only**; both CLIs accept raw `--shard` CTOK
+  files, but not `TokenDataset` mixtures or its validation split.
 
-### 12.5 GPU BPE constraints
+### 12.5 GPU tokenizer constraints
 
-The GPU histogram is dense `vocab × vocab` counters. At vocab 4096 that is 67 MB; above 4096 it
+The GPU BPE histogram is dense `vocab × vocab` counters. At vocab 4096 that is 67 MB; above 4096 it
 exceeds 1 GB, so the GPU path **falls back to the CPU trainer** for larger vocabularies. The
 `chimera_bpe_gpu` CLI documents "max 4096 on GPU". This matters for the 600M model, whose
 vocabulary is 64,000: a 64k tokenizer can only be trained on the host with the current kernels.
+ByteGram has no GPU trainer at all; its CPU trainer supports the full 65,536-token range, so it is
+the viable route to a 64k vocabulary today.
 
 Measured on the Titan X: 32 MB, vocab 4096, `word` method, 2.45 s GPU vs 43.38 s CPU, blobs
 byte-identical, `round trip : exact`.
@@ -759,7 +810,7 @@ interval. `<checkpoint>.lock` prevents two trainers on one file.
 
 ### 17.1 Test suite
 
-`tests/test_main.cpp`, no framework, 2,104 checks, 0 failures at `b486391`. The 28 test functions,
+`tests/test_main.cpp`, no framework, 2,128 checks, 0 failures at `52d0934`. The 28 test functions,
 in file order:
 
 ```
@@ -855,6 +906,9 @@ Every optimisation claim in the README is a measured number on named hardware. T
 | CPU decode 660M | 3–6 tok/s | **calculated**, never measured |
 | GPU training 6M (GTX 1080) | 27,750 tok/s batch 10 | measured |
 | GPU training 6M (Titan X) | 16.13 steps/s ≈ 33.0 ktok/s, batch 16 | measured |
+| GPU training 6M (2× GTX 1080) | 17.66–18.2 steps/s, 2,418–2,485 tok/s, batch 4 × 32 | measured |
+| GPU 600M step, batch 1 × 4, moments in RAM | 0.31 steps/s (fwd 26–28 ms, bwd 0.31–0.34 s, opt 2.88 s) | measured |
+| 600M `--check`, one GTX 1080 | PASS, loss rel 8e-8, worst grad rel 3.4e-5, batch 1 × 4 | measured |
 | GPU BPE 32 MB / vocab 4096 | 2.45 s | measured |
 | CPU BPE 32 MB / vocab 4096 | 43.38 s | measured |
 | 6M pretrain 30k steps | ~1,860 s (~31 min) at 16.13 steps/s; last progress line 28,500 steps in 1,766 s | measured |
@@ -865,8 +919,9 @@ Every optimisation claim in the README is a measured number on named hardware. T
   fewer bytes (quantization) or batching, not faster arithmetic.
 - GPU training: DeltaNet backward dominated every profile; after the three rewrites it remains
   the largest section. Attention backward was 21% at the last measured shape.
-- 600M training: 16·N = 9.84 GiB of state before activations, so an 11 GiB card is the minimum
-  and BF16/sharding is required to go below it. Neither exists.
+- 600M training: 16·N = 9.84 GiB of state before activations. It fits an 8 GiB card only with
+  moment (and optionally weight) offload to pinned host RAM, and fits two cards through `--devices`.
+  BF16 compute does not exist.
 
 ---
 
@@ -876,21 +931,22 @@ Stated plainly so no one plans against a fiction:
 
 1. **GPU inference.** No decode kernels. `chimera_generate` is CPU FP32 only. A CUDA forward
    exists inside the trainer (training shapes, retained history), not as an inference path.
-2. **Learning-rate schedule on the GPU trainer.** Constant rate for the whole run. The flat tail
-   of the 30k run is consistent with this.
-3. **Batched / continuous inference.** One sequence per process.
-4. **Paged or quantized KV cache.** FP32 ring buffer only.
-5. **Quantized model execution.** Operators exist; nothing loads or runs a quantized model.
-6. **HTTP / OpenAI-compatible API, Python client.** Nothing.
-7. **AMD GPUs.** Nothing, not even a HIP build file.
-8. **BF16 / FP16 / TF32.** Nothing; all compute is FP32.
-9. **Distributed training, ZeRO, gradient checkpointing.** Nothing. Activation history is
-   retained, which is why the arena exists.
-10. **Tokenizer training above vocab 4096 on GPU.** Dense-histogram limit; host fallback.
-11. **BPE encoding on GPU.** Encoding is host-only.
-12. **Model serialization other than `CHMKPKT1`.** No safetensors/GGUF export.
-13. **Evaluation harness.** No held-out perplexity, no benchmark suite; loss and samples only.
-14. **`TokenShard`/`TokenDataset` in the training CLI.** Library only.
+2. **Batched / continuous inference.** One sequence per process.
+3. **Paged or quantized KV cache.** FP32 ring buffer only.
+4. **Quantized model execution.** Operators exist; nothing loads or runs a quantized model.
+5. **HTTP / OpenAI-compatible API, Python client.** Nothing.
+6. **AMD GPUs.** Nothing, not even a HIP build file.
+7. **BF16 / FP16 / TF32 compute.** Replay storage may be fp16/bf16 and host moments may be int8;
+   arithmetic is FP32.
+8. **Multi-node distributed training or ZeRO.** Single-host GPU sharding exists (`--devices`);
+   there is no NCCL, no parameter server and no cross-machine path.
+9. **Tokenizer training above vocab 4096 on GPU.** Dense-histogram BPE limit; host fallback.
+   ByteGram training is host-only at any size.
+10. **BPE/ByteGram encoding on GPU.** Encoding is host-only.
+11. **Model serialization other than `CHMKPKT1`.** No safetensors/GGUF export.
+12. **Evaluation harness.** No held-out perplexity, no benchmark suite; loss and samples only.
+13. **`TokenShard`/`TokenDataset` in the training CLI.** Both CLIs accept `--shard` CTOK files;
+    the mixture weights and validation split of `TokenDataset` are still library-only.
 
 Each of these is a candidate milestone, not a hidden feature.
 
