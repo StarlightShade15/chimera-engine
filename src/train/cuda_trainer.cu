@@ -597,14 +597,27 @@ __device__ int gather_positions(int pos, int local_window, const int* historical
     return unique > capacity ? capacity : unique;
 }
 
-__global__ void attention_forward_kernel(float* context, float* probabilities,
-                                         int* positions_scratch, float* score_scratch,
-                                         const float* queries, const float* keys,
-                                         const float* values, int batch, int sequence,
-                                         int heads, int kv_heads, int head_dim,
-                                         int local_window, const int* historical_blocks,
+// One thread per (row, head); the key and value reads are gathers over the window.
+//
+// `kVec` is head_dim/4 and selects the vector path: 4, 8 or 16 float4 per vector, or 0
+// for the scalar fallback. The first version loaded one float at a time and re-read the
+// query row for every key, so each 4-byte gather pulled a 32-byte sector: the single
+// attention layer cost 9.8 ms of a 65 ms step at 6M, 0.1% of the card's throughput. With
+// float4 the same work issues a quarter of the instructions over half the sectors, and
+// the query and context rows stay in registers because the pointers are __restrict__.
+template <int kVec>
+__global__ void attention_forward_kernel(float* __restrict__ context,
+                                         float* __restrict__ probabilities,
+                                         int* __restrict__ positions_scratch,
+                                         float* __restrict__ score_scratch,
+                                         const float* __restrict__ queries,
+                                         const float* __restrict__ keys,
+                                         const float* __restrict__ values, int batch,
+                                         int sequence, int heads, int kv_heads,
+                                         int head_dim, int local_window,
+                                         const int* __restrict__ historical_blocks,
                                          int historical_count, int historical_size,
-                                         int capacity, const int* lengths) {
+                                         int capacity, const int* __restrict__ lengths) {
     const int total = batch * sequence * heads;
     const int query_index = blockIdx.x * blockDim.x + threadIdx.x;
     if (query_index >= total) return;
@@ -629,12 +642,40 @@ __global__ void attention_forward_kernel(float* context, float* probabilities,
     float* probability_row = probabilities + scratch_base;
 
     float maximum = -FLT_MAX;
-    for (int i = 0; i < count; ++i) {
-        const int key_base = (b * sequence + positions[i]) * key_width + kv_head * head_dim;
-        float score = 0.0F;
-        for (int d = 0; d < head_dim; ++d) score += queries[query_base + d] * keys[key_base + d];
-        scores[i] = score * scale;
-        maximum = fmaxf(maximum, scores[i]);
+    if constexpr (kVec > 0) {
+        const float4* query4 = reinterpret_cast<const float4*>(queries + query_base);
+        float4 query_register[kVec];
+#pragma unroll
+        for (int v = 0; v < kVec; ++v) query_register[v] = query4[v];
+        for (int i = 0; i < count; ++i) {
+            const int key_base =
+                (b * sequence + positions[i]) * key_width + kv_head * head_dim;
+            const float4* key4 = reinterpret_cast<const float4*>(keys + key_base);
+            float4 partial = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+#pragma unroll
+            for (int v = 0; v < kVec; ++v) {
+                const float4 k = key4[v];
+                const float4 q = query_register[v];
+                partial.x += q.x * k.x;
+                partial.y += q.y * k.y;
+                partial.z += q.z * k.z;
+                partial.w += q.w * k.w;
+            }
+            const float score =
+                ((partial.x + partial.y) + (partial.z + partial.w)) * scale;
+            scores[i] = score;
+            maximum = fmaxf(maximum, score);
+        }
+    } else {
+        for (int i = 0; i < count; ++i) {
+            const int key_base =
+                (b * sequence + positions[i]) * key_width + kv_head * head_dim;
+            float score = 0.0F;
+            for (int d = 0; d < head_dim; ++d)
+                score += queries[query_base + d] * keys[key_base + d];
+            scores[i] = score * scale;
+            maximum = fmaxf(maximum, scores[i]);
+        }
     }
     float denominator = 0.0F;
     for (int i = 0; i < count; ++i) {
@@ -642,13 +683,37 @@ __global__ void attention_forward_kernel(float* context, float* probabilities,
         denominator += scores[i];
     }
     const float inverse = denominator > 0.0F ? 1.0F / denominator : 0.0F;
-    for (int d = 0; d < head_dim; ++d) context[query_base + d] = 0.0F;
-    for (int i = 0; i < count; ++i) {
-        const float probability = scores[i] * inverse;
-        probability_row[i] = probability;
-        const int value_base = (b * sequence + positions[i]) * key_width + kv_head * head_dim;
-        for (int d = 0; d < head_dim; ++d) {
-            context[query_base + d] += probability * values[value_base + d];
+    if constexpr (kVec > 0) {
+        float4 accumulated[kVec];
+#pragma unroll
+        for (int v = 0; v < kVec; ++v) accumulated[v] = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        for (int i = 0; i < count; ++i) {
+            const float probability = scores[i] * inverse;
+            probability_row[i] = probability;
+            const int value_base =
+                (b * sequence + positions[i]) * key_width + kv_head * head_dim;
+            const float4* value4 = reinterpret_cast<const float4*>(values + value_base);
+#pragma unroll
+            for (int v = 0; v < kVec; ++v) {
+                const float4 x = value4[v];
+                accumulated[v].x += probability * x.x;
+                accumulated[v].y += probability * x.y;
+                accumulated[v].z += probability * x.z;
+                accumulated[v].w += probability * x.w;
+            }
+        }
+        float4* destination = reinterpret_cast<float4*>(context + query_base);
+#pragma unroll
+        for (int v = 0; v < kVec; ++v) destination[v] = accumulated[v];
+    } else {
+        for (int d = 0; d < head_dim; ++d) context[query_base + d] = 0.0F;
+        for (int i = 0; i < count; ++i) {
+            const float probability = scores[i] * inverse;
+            probability_row[i] = probability;
+            const int value_base =
+                (b * sequence + positions[i]) * key_width + kv_head * head_dim;
+            for (int d = 0; d < head_dim; ++d)
+                context[query_base + d] += probability * values[value_base + d];
         }
     }
     for (int i = count; i < capacity; ++i) probability_row[i] = 0.0F;
@@ -670,12 +735,15 @@ __global__ void attention_forward_kernel(float* context, float* probabilities,
 // pairs that are masked out stay zero, so the gathers can read them without re-deriving the
 // mask. Consecutive threads in the gathers differ in d, so each vector read is one coalesced
 // transaction, and no two threads write the same element.
+template <int kVec>
 __global__ void attention_score_backward_kernel(
-    const float* d_context, const float* probabilities, int* positions_scratch,
-    float* d_probability_scratch, const float* values, float* dense_p, float* dense_w,
-    int batch, int sequence, int heads, int kv_heads, int head_dim, int local_window,
-    const int* historical_blocks, int historical_count, int historical_size, int capacity,
-    const int* lengths) {
+    const float* __restrict__ d_context, const float* __restrict__ probabilities,
+    int* __restrict__ positions_scratch, float* __restrict__ d_probability_scratch,
+    const float* __restrict__ values, float* __restrict__ dense_p,
+    float* __restrict__ dense_w, int batch, int sequence, int heads, int kv_heads,
+    int head_dim, int local_window, const int* __restrict__ historical_blocks,
+    int historical_count, int historical_size, int capacity,
+    const int* __restrict__ lengths) {
     const int total = batch * sequence * heads;
     const int query_index = blockIdx.x * blockDim.x + threadIdx.x;
     if (query_index >= total) return;
@@ -704,14 +772,40 @@ __global__ void attention_score_backward_kernel(
         (static_cast<std::size_t>(b) * heads + head) * sequence + pos;
 
     float dot = 0.0F;
-    for (int i = 0; i < count; ++i) {
-        const int value_base = (b * sequence + positions[i]) * key_width + kv_head * head_dim;
-        float total_probability = 0.0F;
-        for (int d = 0; d < head_dim; ++d) {
-            total_probability += upstream[d] * values[value_base + d];
+    if constexpr (kVec > 0) {
+        const float4* upstream4 = reinterpret_cast<const float4*>(upstream);
+        float4 upstream_register[kVec];
+#pragma unroll
+        for (int v = 0; v < kVec; ++v) upstream_register[v] = upstream4[v];
+        for (int i = 0; i < count; ++i) {
+            const int value_base =
+                (b * sequence + positions[i]) * key_width + kv_head * head_dim;
+            const float4* value4 = reinterpret_cast<const float4*>(values + value_base);
+            float4 partial = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+#pragma unroll
+            for (int v = 0; v < kVec; ++v) {
+                const float4 x = value4[v];
+                const float4 u = upstream_register[v];
+                partial.x += u.x * x.x;
+                partial.y += u.y * x.y;
+                partial.z += u.z * x.z;
+                partial.w += u.w * x.w;
+            }
+            const float total_probability =
+                (partial.x + partial.y) + (partial.z + partial.w);
+            d_probability[i] = total_probability;
+            dot += probability_row[i] * total_probability;
         }
-        d_probability[i] = total_probability;
-        dot += probability_row[i] * total_probability;
+    } else {
+        for (int i = 0; i < count; ++i) {
+            const int value_base =
+                (b * sequence + positions[i]) * key_width + kv_head * head_dim;
+            float total_probability = 0.0F;
+            for (int d = 0; d < head_dim; ++d)
+                total_probability += upstream[d] * values[value_base + d];
+            d_probability[i] = total_probability;
+            dot += probability_row[i] * total_probability;
+        }
     }
     for (int i = 0; i < count; ++i) {
         const float probability = probability_row[i];
@@ -2047,14 +2141,43 @@ float* Replica::layer_forward(std::size_t layer, float* dh, bool save_history) {
             static_cast<int>(kv_heads), static_cast<int>(head_dim));
         s.probabilities = alloc(rows * heads * attn_capacity);
         s.mixed_input = alloc0(rows * qwidth);
-        attention_forward_kernel<<<blocks_for(rows * heads), kThreads>>>(
-            s.mixed_input, s.probabilities, attn_positions, attn_scratch, s.rq, s.rk,
-            s.vp, static_cast<int>(batch), static_cast<int>(sequence),
-            static_cast<int>(heads), static_cast<int>(kv_heads),
-            static_cast<int>(head_dim), static_cast<int>(mc.local_attention_window),
-            historical_blocks, historical_count,
-            static_cast<int>(mc.historical_block_size),
-            static_cast<int>(attn_capacity), lengths);
+        const dim3 attention_grid(static_cast<unsigned>(blocks_for(rows * heads)));
+        if (head_dim == 16)
+            attention_forward_kernel<4><<<attention_grid, kThreads>>>(
+                s.mixed_input, s.probabilities, attn_positions, attn_scratch, s.rq, s.rk,
+                s.vp, static_cast<int>(batch), static_cast<int>(sequence),
+                static_cast<int>(heads), static_cast<int>(kv_heads),
+                static_cast<int>(head_dim), static_cast<int>(mc.local_attention_window),
+                historical_blocks, historical_count,
+                static_cast<int>(mc.historical_block_size),
+                static_cast<int>(attn_capacity), lengths);
+        else if (head_dim == 32)
+            attention_forward_kernel<8><<<attention_grid, kThreads>>>(
+                s.mixed_input, s.probabilities, attn_positions, attn_scratch, s.rq, s.rk,
+                s.vp, static_cast<int>(batch), static_cast<int>(sequence),
+                static_cast<int>(heads), static_cast<int>(kv_heads),
+                static_cast<int>(head_dim), static_cast<int>(mc.local_attention_window),
+                historical_blocks, historical_count,
+                static_cast<int>(mc.historical_block_size),
+                static_cast<int>(attn_capacity), lengths);
+        else if (head_dim == 64)
+            attention_forward_kernel<16><<<attention_grid, kThreads>>>(
+                s.mixed_input, s.probabilities, attn_positions, attn_scratch, s.rq, s.rk,
+                s.vp, static_cast<int>(batch), static_cast<int>(sequence),
+                static_cast<int>(heads), static_cast<int>(kv_heads),
+                static_cast<int>(head_dim), static_cast<int>(mc.local_attention_window),
+                historical_blocks, historical_count,
+                static_cast<int>(mc.historical_block_size),
+                static_cast<int>(attn_capacity), lengths);
+        else
+            attention_forward_kernel<0><<<attention_grid, kThreads>>>(
+                s.mixed_input, s.probabilities, attn_positions, attn_scratch, s.rq, s.rk,
+                s.vp, static_cast<int>(batch), static_cast<int>(sequence),
+                static_cast<int>(heads), static_cast<int>(kv_heads),
+                static_cast<int>(head_dim), static_cast<int>(mc.local_attention_window),
+                historical_blocks, historical_count,
+                static_cast<int>(mc.historical_block_size),
+                static_cast<int>(attn_capacity), lengths);
         s.mixed = alloc(rows * hidden);
         gemm_nn(s.mixed_input, param(prefix + "attention.o").value, s.mixed,
                 static_cast<int>(rows), static_cast<int>(hidden),
@@ -2380,14 +2503,43 @@ void Replica::backward() {
             // the window, so masked slots must be zero rather than stale.
             zero(attn_dense_p, dense_slots);
             zero(attn_dense_w, dense_slots);
-            attention_score_backward_kernel<<<blocks_for(rows * heads), kThreads>>>(
-                g.d_mixed_input, s.probabilities, attn_positions, attn_scratch, s.vp,
-                attn_dense_p, attn_dense_w, static_cast<int>(batch),
-                static_cast<int>(sequence), static_cast<int>(heads),
-                static_cast<int>(kv_heads), static_cast<int>(head_dim),
-                static_cast<int>(mc.local_attention_window), historical_blocks,
-                historical_count, static_cast<int>(mc.historical_block_size),
-                static_cast<int>(attn_capacity), lengths);
+            const dim3 score_grid(static_cast<unsigned>(blocks_for(rows * heads)));
+            if (head_dim == 16)
+                attention_score_backward_kernel<4><<<score_grid, kThreads>>>(
+                    g.d_mixed_input, s.probabilities, attn_positions, attn_scratch, s.vp,
+                    attn_dense_p, attn_dense_w, static_cast<int>(batch),
+                    static_cast<int>(sequence), static_cast<int>(heads),
+                    static_cast<int>(kv_heads), static_cast<int>(head_dim),
+                    static_cast<int>(mc.local_attention_window), historical_blocks,
+                    historical_count, static_cast<int>(mc.historical_block_size),
+                    static_cast<int>(attn_capacity), lengths);
+            else if (head_dim == 32)
+                attention_score_backward_kernel<8><<<score_grid, kThreads>>>(
+                    g.d_mixed_input, s.probabilities, attn_positions, attn_scratch, s.vp,
+                    attn_dense_p, attn_dense_w, static_cast<int>(batch),
+                    static_cast<int>(sequence), static_cast<int>(heads),
+                    static_cast<int>(kv_heads), static_cast<int>(head_dim),
+                    static_cast<int>(mc.local_attention_window), historical_blocks,
+                    historical_count, static_cast<int>(mc.historical_block_size),
+                    static_cast<int>(attn_capacity), lengths);
+            else if (head_dim == 64)
+                attention_score_backward_kernel<16><<<score_grid, kThreads>>>(
+                    g.d_mixed_input, s.probabilities, attn_positions, attn_scratch, s.vp,
+                    attn_dense_p, attn_dense_w, static_cast<int>(batch),
+                    static_cast<int>(sequence), static_cast<int>(heads),
+                    static_cast<int>(kv_heads), static_cast<int>(head_dim),
+                    static_cast<int>(mc.local_attention_window), historical_blocks,
+                    historical_count, static_cast<int>(mc.historical_block_size),
+                    static_cast<int>(attn_capacity), lengths);
+            else
+                attention_score_backward_kernel<0><<<score_grid, kThreads>>>(
+                    g.d_mixed_input, s.probabilities, attn_positions, attn_scratch, s.vp,
+                    attn_dense_p, attn_dense_w, static_cast<int>(batch),
+                    static_cast<int>(sequence), static_cast<int>(heads),
+                    static_cast<int>(kv_heads), static_cast<int>(head_dim),
+                    static_cast<int>(mc.local_attention_window), historical_blocks,
+                    historical_count, static_cast<int>(mc.historical_block_size),
+                    static_cast<int>(attn_capacity), lengths);
             attention_query_grad_kernel<<<blocks_for(rows * qwidth), kThreads>>>(
                 g.d_rq, s.rk, attn_dense_w, attn_positions, static_cast<int>(batch),
                 static_cast<int>(sequence), static_cast<int>(heads),
