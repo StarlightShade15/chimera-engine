@@ -472,8 +472,8 @@ training-batch step time are still unmeasured.
 When the model already fits one card, `--replicate` is the faster multi-GPU mode: the full model
 lives on every device, the batch is split, and one contiguous all-reduce plus weight publish runs
 per step (46 MB at 6M). Measured 6M on two GTX 1080s: 54.1 ktok/s at global batch 32 and
-40.1 ktok/s at global batch 16, both 1.27× the same shapes before the 2026-12-14 kernel work;
-one card reaches 35.4 ktok/s at batch 16. Layer sharding at the same size reaches only
+40.9 ktok/s at global batch 16, both 1.27× the same shapes before the 2026-12-14 kernel work;
+one card reaches 36.2 ktok/s at batch 16. Layer sharding at the same size reaches only
 2.4 ktok/s because per-layer peer transfers dominate.
 
 ### 5.2 DeltaNet adjoint history (the dominant activation)

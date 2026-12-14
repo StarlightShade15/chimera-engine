@@ -442,12 +442,12 @@ batch 10 is the setting to keep.
 
 #### Current numbers (2026-12-14, two GTX 1080s)
 
-6M, sequence 128, activations kept, FP32. One card, batch 16: **35.4 ktok/s**, 58 ms per step
-(forward 14 ms, backward 43 ms, AdamW 1 ms). Inside that: DeltaNet forward 8.7 ms and backward
-31.6 ms (both across the five DeltaNet layers), the one attention layer 3.8 ms forward and
+6M, sequence 128, activations kept, FP32. One card, batch 16: **36.2 ktok/s**, 55 ms per step
+(forward 14 ms, backward 41.5 ms, AdamW 1 ms). Inside that: DeltaNet forward 8.9 ms and backward
+30.6 ms (both across the five DeltaNet layers), the one attention layer 3.8 ms forward and
 10.0 ms backward, gradient norm 0.19 ms.
 
-Three changes since the first 26.6 ktok/s measurement, each gated by `--check`:
+Four changes since the first 26.6 ktok/s measurement, each gated by `--check`:
 
 | change | step | why it mattered |
 |---|---:|---|
@@ -455,12 +455,13 @@ Three changes since the first 26.6 ktok/s measurement, each gated by `--check`:
 | template the DeltaNet kernels on `head_dim` | 70.6 ms | every inner loop gets a compile-time trip count, so nvcc unrolls it and folds the addressing; at 6.4 warps per SM a dependent chain of indexed shared loads has nothing to hide behind |
 | stage S_pos in shared memory | 64.8 ms | reading it row-wise from global history cost a 128-byte line per lane per element |
 | `float4` attention forward and score backward | 58.4 ms | 4-byte gathers pulled a sector each; the single attention layer was 9.8 ms of the forward alone |
+| adjoint column in registers, written out once per position | 55.4 ms | the column loads, stores and read-modify-writes were ~192 of ~544 shared accesses per position; registers can hold only the column, so the row read still goes through shared |
 
 Two cards in `--replicate` mode (full model per card, batch split, one contiguous all-reduce):
 
 | global batch | per card | two cards | before these changes | speed-up |
 |---:|---:|---:|---:|---:|
-| 16 x 128 | 8 rows | **40.1 ktok/s** | 31.7 ktok/s | 1.26x |
+| 16 x 128 | 8 rows | **40.9 ktok/s** | 31.7 ktok/s | 1.29x |
 | 32 x 128 | 16 rows | **54.1 ktok/s** | 42.6 ktok/s | 1.27x |
 
 The 46 MB all-reduce and weight publish take ~9 ms per step, so scaling is below 2x. Layer

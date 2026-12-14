@@ -266,7 +266,7 @@ production → stage 15.
   hardware and the shape.
 - **Done so far:** CPU decode 105 → 345–480 tok/s (2.6–4.5×); DeltaNet 2.8× on the 1080;
   attention backward atomics removed (27,750 tok/s at batch 10); BPE 17.7× GPU vs CPU; fused and
-  double-buffered DeltaNet kernels; 6M on 2× GTX 1080 54.1 ktok/s replicate, 35.4 ktok/s on one card,
+  double-buffered DeltaNet kernels; 6M on 2× GTX 1080 54.1 ktok/s replicate, 36.2 ktok/s on one card,
   layer-sharded run 17.66–18.2 steps/s;
 600M batch 1 × 4 step measured at 0.31 steps/s with offloaded moments.
 - **Blockers:** `22d99c4` has parity and one 100-step timing on two 1080s; the three earlier CUDA

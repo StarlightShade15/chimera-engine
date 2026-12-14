@@ -219,17 +219,19 @@ CONFIRMED
   at 17.66 steps/s (2,418–2,485 tok/s), batch 4 × 32, micro-batch 1, `--activations recompute`.
   Per-layer peer transfers dominate a small model.
 - **Measured, replicate:** 6M two-GPU `--check` PASS (loss rel 1.1e-7, worst grad 2.2e-5);
-  **54.1 ktok/s at global batch 32** (16 rows per card) and 40.1 ktok/s at batch 16, against
-  42.6 and 31.7 for the same shapes before the kernel work below (1.27×), and 35.4 ktok/s on
+  **54.1 ktok/s at global batch 32** (16 rows per card) and 40.9 ktok/s at batch 16, against
+  42.6 and 31.7 for the same shapes before the kernel work below (1.27×), and 36.2 ktok/s on
   one card at batch 16. The 46 MB all-reduce plus weight publish costs ~9 ms of a ~38 ms step
   at batch 16. Scaling is below 2× because the reduction is not overlapped with the backward.
 - **Kernel work, 2026-12-14:** the DeltaNet forward and backward are templated on `head_dim`
   (16/32/64) so their inner loops unroll; the backward stages S_pos in shared memory for
   `head_dim` ≤ 32 (64 would exceed Pascal's 48 KiB per block); the gradient-norm reduction is
   one launch with a shared-memory block reduction; the attention forward and score backward
-  read keys and values as `float4` with the row vector in registers. On one card at 6M,
-  batch 16 × 128: **26.6 → 35.4 ktok/s**, step 76.9 → 58.4 ms. The DeltaNet backward is
-  instruction-bound, not occupancy-bound: per-token time is flat from batch 16 to 64.
+  read keys and values as `float4` with the row vector in registers, and the DeltaNet backward
+  keeps the adjoint column in registers and writes it to shared once per position for the row
+  dot. On one card at 6M, batch 16 × 128: **26.6 → 36.2 ktok/s**, step 76.9 → 55.4 ms. The
+  DeltaNet backward is instruction-bound, not occupancy-bound: per-token time is flat from
+  batch 16 to 64.
 
 ### D23 — Host offload and activation policies are explicit, budgeted options — CONFIRMED
 
@@ -554,8 +556,8 @@ silent.
 | 18.2 steps/s | 6M, 2× GTX 1080, batch 4 × 32, micro-batch 1, recompute, 100-step run, `22d99c4` |
 | 17.66 steps/s / 2,418–2,485 tok/s | same shape, 60-step run; use this range |
 | 0.31 steps/s | 600M, one GTX 1080, batch 1 × 4, moments in RAM; optimizer 2.88 s of the 3.23 s step |
-| 54.1 / 40.1 ktok/s | 6M replicate on 2× GTX 1080 at global batch 32 / 16, after the kernel work of `a61a597`+`c4fb71e` |
-| 35.4 ktok/s | 6M, one GTX 1080, batch 16 × 128, same commit; step 58.4 ms against 76.9 before |
+| 54.1 / 40.9 ktok/s | 6M replicate on 2× GTX 1080 at global batch 32 / 16, after the kernel work of `a61a597`+`c4fb71e` |
+| 36.2 ktok/s | 6M, one GTX 1080, batch 16 × 128, same commit; step 55.4 ms against 76.9 before |
 | 46.5 MB / ~9 ms | replicate all-reduce + weight publish per step at 6M, PCIe-staged (no GPUDirect) |
 | 9e-8 / 7.2e-6 | two-GPU 6M `--check` loss relative / worst gradient relative |
 | 8e-8 / 3.4e-5 | 600M one-step `--check` loss relative / worst gradient relative, batch 1 × 4, one GTX 1080 |

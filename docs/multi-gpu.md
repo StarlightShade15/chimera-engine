@@ -6,7 +6,7 @@ two ways to use a second card, and they are not interchangeable:
 - **`--replicate`** puts the whole model on every GPU and splits the global batch, then
   sums gradients. Use it when the model fits on one card; it is the fast mode. At 6M on
   two GTX 1080s it measured **54.1 ktok/s at global batch 32** (16 rows per GPU) and
-  **40.1 ktok/s at global batch 16**, against 35.4 ktok/s on one card at batch 16.
+  **40.9 ktok/s at global batch 16**, against 36.2 ktok/s on one card at batch 16.
 - **Layer sharding** (the default with several devices, no flag) puts different layers on
   different GPUs and moves weights between them. Use it when the model does not fit on
   one card. It is correct but slow for small models: 2.4 ktok/s at 6M, because per-layer

@@ -274,8 +274,8 @@ Design rules that constrain everything:
   layer-shards the model; `--replicate` instead keeps the whole model on every card and splits the
   batch, which is the fast mode when the model fits. With `--offload-optimizer` / `--auto-offload`
   the moments and optionally the layer weights live in pinned host RAM. Measured on two 1080s at
-  6M: replicas reach **54.1 ktok/s at global batch 32** (16 rows per card) and 40.1 ktok/s at
-  batch 16; one card reaches **35.4 ktok/s at batch 16** (58.4 ms per step), which is **+33%**
+  6M: replicas reach **54.1 ktok/s at global batch 32** (16 rows per card) and 40.9 ktok/s at
+  batch 16; one card reaches **36.2 ktok/s at batch 16** (55.4 ms per step), which is **+36%**
   over the same shape before the 2026-12-14 kernel work (templated DeltaNet kernels, staged
   S_pos, fused gradient norm, `float4` attention gathers). The 46 MB all-reduce costs ~9 ms per
   step. Sharding is correct but slow at this size (batch 4 × 32: 17.7–18.2 steps/s) and exists
@@ -313,7 +313,7 @@ and/or more capacity, not more steps at 3e-4.
 | Workstation | none (12-core CPU, MinGW-w64 GCC 16.2) | build, tests, CPU benchmarks | 2,128 checks pass; 6M decode 345–480 tok/s |
 | Rented #1 | GTX 1080 8 GiB, sm_61, CUDA 12.8 | kernel development, first 6M run | 27,750 tok/s at batch 10 after `d4f7ffa` |
 | Rented #2 | **TITAN X (Pascal) 11 GiB, 28 SMs, sm_61**, Ubuntu 24.04, 4 vCPU | BPE + 6M training | BPE 2.45 s; training 16.13 steps/s ≈ 33.0 ktok/s |
-| Rented #3 | **2× GTX 1080 8 GiB, sm_61**, Ubuntu 24.04, 4 vCPU, CUDA 12.8 installed from the NVIDIA apt repo (the image ships CUDA 13.0, which cannot build sm_61), 15 GiB RAM | 6M multi-GPU + parity, 600M gate and step timing, kernel profiling | 6M two-GPU `--check` PASS in both modes (shard 9e-8 / 7.2e-6; replicate 1.1e-7 / 2.2e-5); replicate **54.1 ktok/s at batch 32**, 40.1 at batch 16; one card **35.4 ktok/s at batch 16** (+33% from the kernel work); shard 17.66–18.2 steps/s; **600M one-step `--check` PASS** on one GPU (loss rel 8e-8, worst grad 3.7e-5); 600M batch 1 × 4 at 0.31 steps/s with offloaded moments |
+| Rented #3 | **2× GTX 1080 8 GiB, sm_61**, Ubuntu 24.04, 4 vCPU, CUDA 12.8 installed from the NVIDIA apt repo (the image ships CUDA 13.0, which cannot build sm_61), 15 GiB RAM | 6M multi-GPU + parity, 600M gate and step timing, kernel profiling | 6M two-GPU `--check` PASS in both modes (shard 9e-8 / 7.2e-6; replicate 1.1e-7 / 2.2e-5); replicate **54.1 ktok/s at batch 32**, 40.9 at batch 16; one card **36.2 ktok/s at batch 16** (+33% from the kernel work); shard 17.66–18.2 steps/s; **600M one-step `--check` PASS** on one GPU (loss rel 8e-8, worst grad 3.7e-5); 600M batch 1 × 4 at 0.31 steps/s with offloaded moments |
 
 Operational facts learned the hard way, recorded so they are not relearned:
 
