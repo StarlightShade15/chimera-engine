@@ -473,7 +473,10 @@ The DeltaNet backward is instruction-bound, not occupancy-bound: quadrupling res
 threads as the next lever and points at fewer shared-memory instructions per position instead.
 
 `--profile` is per step and now also splits the backward into activation setup, FFN, the layer
-kernel (DeltaNet or attention plus convolutions) and the projections.
+kernel (DeltaNet or attention plus convolutions) and the projections. An attention layer's
+backward is further split into its score, query-gradient and key/value-gradient kernels: at 6M,
+batch 16 × 128, `abwd` is 9.81 ms and those three are 3.85, 1.85 and 0.49, the rest being the
+o-projection, the two RoPE passes and the dense scratch zeroing.
 
 ### BPE training: two methods, two backends
 

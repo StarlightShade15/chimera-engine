@@ -231,7 +231,10 @@ CONFIRMED
   keeps the adjoint column in registers and writes it to shared once per position for the row
   dot. On one card at 6M, batch 16 × 128: **26.6 → 36.2 ktok/s**, step 76.9 → 55.4 ms. The
   DeltaNet backward is instruction-bound, not occupancy-bound: per-token time is flat from
-  batch 16 to 64.
+  batch 16 to 64. `--profile` also attributes an attention layer's backward: at that shape
+  `abwd` 9.81 ms = score 3.85 + query-gradient 1.85 + key/value 0.49, the remainder being the
+  o-projection, the two RoPE passes and the dense scratch zeroing. The key/value pass is
+  therefore not worth touching; the score kernel, already 2.6× cheaper after `float4`, at most.
 
 ### D23 — Host offload and activation policies are explicit, budgeted options — CONFIRMED
 
