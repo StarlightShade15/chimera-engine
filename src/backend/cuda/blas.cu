@@ -3,19 +3,27 @@
 
 #include <cublas_v2.h>
 
-#include <mutex>
+#include <map>
 
 namespace chimera::cuda {
 namespace {
 
 cublasHandle_t handle() {
-    static cublasHandle_t instance = nullptr;
-    static std::mutex mutex;
-    std::lock_guard<std::mutex> lock(mutex);
-    if (instance == nullptr) {
-        CHIMERA_CUDA_CHECK(cudaSetDevice(0));
-        CHIMERA_BLAS_CHECK(cublasCreate(&instance));
-    }
+    struct Handles {
+        std::map<int, cublasHandle_t> handles;
+        ~Handles() {
+            int prior = 0;
+            if (cudaGetDevice(&prior) != cudaSuccess) return;
+            for (auto [id, h] : handles)
+                if (h && cudaSetDevice(id) == cudaSuccess) cublasDestroy(h);
+            cudaSetDevice(prior);
+        }
+    };
+    thread_local Handles local;
+    int id = 0;
+    CHIMERA_CUDA_CHECK(cudaGetDevice(&id));
+    auto& instance = local.handles[id];
+    if (!instance) CHIMERA_BLAS_CHECK(cublasCreate(&instance));
     return instance;
 }
 

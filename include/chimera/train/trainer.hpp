@@ -30,6 +30,7 @@ struct TrainingConfig {
     double max_gradient_norm = 1.0;
     std::size_t gradient_accumulation = 1;
     std::uint64_t seed = 1;
+    bool checkpoint_layers = false;
 
     void validate() const;
 };

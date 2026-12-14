@@ -49,6 +49,58 @@ void validate_batch(const model::ChimeraConfig& config,
     }
 }
 
+template<class Lookup>
+Value run_layer(Tape& tape, Value hidden, Value memory, const model::ChimeraConfig& config,
+                const Layout& layout, std::size_t layer, const Lookup& get) {
+    const auto prefix = "layers." + std::to_string(layer) + ".";
+    auto normalized = tape.rms_norm(hidden, get(prefix + "norm1"), config.rms_epsilon);
+    auto gates = ops::controller_gates(tape, normalized, get("controller.scorer"),
+                                       get("controller.slopes"),
+                                       get("controller.layer_logits"), layer);
+    Value mixed;
+    if (config.layer_pattern[layer] == model::LayerType::DeltaNet) {
+        const auto delta = prefix + "deltanet.";
+        auto query = tape.matmul(normalized, get(delta + "q"));
+        auto key = tape.matmul(normalized, get(delta + "k"));
+        auto value = tape.matmul(normalized, get(delta + "v"));
+        auto gate = tape.matmul(normalized, get(delta + "z"));
+        auto beta = tape.matmul(normalized, get(delta + "beta"));
+        auto decay = tape.matmul(normalized, get(delta + "decay"));
+        auto convolved_query = ops::causal_conv(tape, query, get(delta + "q_conv"), layout);
+        auto convolved_key = ops::causal_conv(tape, key, get(delta + "k_conv"), layout);
+        auto convolved_value = ops::causal_conv(tape, value, get(delta + "v_conv"), layout);
+        auto recurrent = ops::deltanet(tape, convolved_query, convolved_key,
+                                       convolved_value, gate, beta, decay,
+                                       config.delta_heads, config.head_dim, layout);
+        mixed = tape.matmul(recurrent, get(delta + "o"));
+    } else {
+        const auto attention = prefix + "attention.";
+        auto query = tape.matmul(normalized, get(attention + "q"));
+        auto key = tape.matmul(normalized, get(attention + "k"));
+        auto value = tape.matmul(normalized, get(attention + "v"));
+        auto rotated_query = ops::rope(tape, query, config.attention_heads,
+                                       config.head_dim, config.rope_theta, layout);
+        auto rotated_key = ops::rope(tape, key, config.kv_heads, config.head_dim,
+                                     config.rope_theta, layout);
+        auto context = ops::gqa_attention(tape, rotated_query, rotated_key, value,
+                                          config, layout);
+        mixed = tape.matmul(context, get(attention + "o"));
+    }
+    auto updated = ops::residual_mix(tape, hidden, memory, mixed, gates, 0, 1);
+    auto feed_forward_input = tape.rms_norm(updated, get(prefix + "norm2"),
+                                            config.rms_epsilon);
+    auto feed_forward_gate = tape.matmul(feed_forward_input, get(prefix + "ffn.gate"));
+    auto feed_forward_up = tape.matmul(feed_forward_input, get(prefix + "ffn.up"));
+    auto activated = tape.silu(feed_forward_gate);
+    auto product = tape.multiply(activated, feed_forward_up);
+    auto feed_forward_output = tape.matmul(product, get(prefix + "ffn.down"));
+    auto feed_forward_gates = ops::controller_gates(
+        tape, feed_forward_input, get("controller.scorer"), get("controller.slopes"),
+        get("controller.layer_logits"), layer);
+    return ops::residual_mix(tape, updated, feed_forward_output,
+                               feed_forward_gates, 2);
+}
+
 } // namespace
 
 TrainableChimera::TrainableChimera(model::ChimeraConfig config, std::uint64_t seed,
@@ -88,7 +140,7 @@ Layout TrainableChimera::layout_for(
 
 TrainableChimera::Forward TrainableChimera::forward(
     Tape& tape, const std::vector<std::vector<std::uint32_t>>& inputs,
-    const std::vector<std::vector<std::int64_t>>& targets) const {
+    const std::vector<std::vector<std::int64_t>>& targets, bool checkpoint_layers) const {
     const auto& config = this->config();
     Layout layout;
     validate_batch(config, inputs, targets, layout);
@@ -128,53 +180,27 @@ TrainableChimera::Forward TrainableChimera::forward(
     auto memory = tape.matmul(features, get("engram.projection"));
 
     for (std::size_t layer = 0; layer < config.layer_pattern.size(); ++layer) {
-        const auto prefix = "layers." + std::to_string(layer) + ".";
-        auto normalized = tape.rms_norm(hidden, get(prefix + "norm1"), config.rms_epsilon);
-        auto gates = ops::controller_gates(tape, normalized, get("controller.scorer"),
-                                           get("controller.slopes"),
-                                           get("controller.layer_logits"), layer);
-        Value mixed;
-        if (config.layer_pattern[layer] == model::LayerType::DeltaNet) {
-            const auto delta = prefix + "deltanet.";
-            auto query = tape.matmul(normalized, get(delta + "q"));
-            auto key = tape.matmul(normalized, get(delta + "k"));
-            auto value = tape.matmul(normalized, get(delta + "v"));
-            auto gate = tape.matmul(normalized, get(delta + "z"));
-            auto beta = tape.matmul(normalized, get(delta + "beta"));
-            auto decay = tape.matmul(normalized, get(delta + "decay"));
-            auto convolved_query = ops::causal_conv(tape, query, get(delta + "q_conv"), layout);
-            auto convolved_key = ops::causal_conv(tape, key, get(delta + "k_conv"), layout);
-            auto convolved_value = ops::causal_conv(tape, value, get(delta + "v_conv"), layout);
-            auto recurrent = ops::deltanet(tape, convolved_query, convolved_key,
-                                           convolved_value, gate, beta, decay,
-                                           config.delta_heads, config.head_dim, layout);
-            mixed = tape.matmul(recurrent, get(delta + "o"));
-        } else {
-            const auto attention = prefix + "attention.";
-            auto query = tape.matmul(normalized, get(attention + "q"));
-            auto key = tape.matmul(normalized, get(attention + "k"));
-            auto value = tape.matmul(normalized, get(attention + "v"));
-            auto rotated_query = ops::rope(tape, query, config.attention_heads,
-                                           config.head_dim, config.rope_theta, layout);
-            auto rotated_key = ops::rope(tape, key, config.kv_heads, config.head_dim,
-                                         config.rope_theta, layout);
-            auto context = ops::gqa_attention(tape, rotated_query, rotated_key, value,
-                                              config, layout);
-            mixed = tape.matmul(context, get(attention + "o"));
+        if (!checkpoint_layers) {
+            hidden = run_layer(tape, hidden, memory, config, layout, layer, get);
+            continue;
         }
-        auto updated = ops::residual_mix(tape, hidden, memory, mixed, gates, 0, 1);
-        auto feed_forward_input = tape.rms_norm(updated, get(prefix + "norm2"),
-                                                config.rms_epsilon);
-        auto feed_forward_gate = tape.matmul(feed_forward_input, get(prefix + "ffn.gate"));
-        auto feed_forward_up = tape.matmul(feed_forward_input, get(prefix + "ffn.up"));
-        auto activated = tape.silu(feed_forward_gate);
-        auto product = tape.multiply(activated, feed_forward_up);
-        auto feed_forward_output = tape.matmul(product, get(prefix + "ffn.down"));
-        auto feed_forward_gates = ops::controller_gates(
-            tape, feed_forward_input, get("controller.scorer"), get("controller.slopes"),
-            get("controller.layer_logits"), layer);
-        hidden = ops::residual_mix(tape, updated, feed_forward_output,
-                                   feed_forward_gates, 2);
+        // Capture stable names and indices only. The local tape is rebuilt from
+        // the same hidden state, Engram projection and trainable inputs.
+        std::vector<Value> leaves{hidden, memory};
+        std::unordered_map<std::string, std::size_t> slots;
+        const auto prefix = "layers." + std::to_string(layer) + ".";
+        for (std::size_t i = 0; i < parameters_.size(); ++i) {
+            const auto& name = parameters_[i]->name;
+            if (name.starts_with(prefix) || name.starts_with("controller.")) {
+                slots.emplace(name, leaves.size());
+                leaves.push_back(values[i]);
+            }
+        }
+        hidden = tape.checkpoint(leaves,
+            [config, layout, layer, slots = std::move(slots)](Tape& local, std::span<const Value> v) {
+                return run_layer(local, v[0], v[1], config, layout, layer,
+                    [&](const std::string& name) { return v[slots.at(name)]; });
+            });
     }
 
     auto final_hidden = tape.rms_norm(hidden, get("final_norm"), config.rms_epsilon);

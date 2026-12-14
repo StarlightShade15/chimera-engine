@@ -169,8 +169,12 @@ void validate_records(const Checkpoint& checkpoint) {
 
 } // namespace
 
-void save(const std::string& path, const Checkpoint& checkpoint) {
-    validate_records(checkpoint);
+static void write_checkpoint(const std::string& path, const Checkpoint& checkpoint,
+                             const TensorSource* source) {
+    const auto count = source ? source->count : checkpoint.parameters.size();
+    if (!count || count > kMaxTensorCount) throw std::invalid_argument("invalid parameter count");
+    std::vector<std::size_t> sizes;
+    std::unordered_set<std::string> names;
     const auto temporary = path + ".tmp";
     const auto backup = path + ".bak";
     {
@@ -186,8 +190,15 @@ void save(const std::string& path, const Checkpoint& checkpoint) {
         writer.pod(checkpoint.skipped_steps);
         writer.pod(static_cast<std::uint64_t>(checkpoint.tokenizer.size()));
         writer.write(checkpoint.tokenizer.data(), checkpoint.tokenizer.size());
-        writer.pod(static_cast<std::uint64_t>(checkpoint.parameters.size()));
-        for (const auto& record : checkpoint.parameters) {
+        writer.pod(static_cast<std::uint64_t>(count));
+        for (std::size_t i = 0; i < count; ++i) {
+            TensorRecord fetched;
+            if (source) fetched = source->parameter(i);
+            const auto& record = source ? fetched : checkpoint.parameters[i];
+            if (source && (record.name.empty() || !names.insert(record.name).second ||
+                           !record.tensor.is_contiguous()))
+                throw std::invalid_argument("invalid streamed parameter");
+            sizes.push_back(record.tensor.numel());
             const auto& tensor = record.tensor;
             writer.pod(static_cast<std::uint64_t>(record.name.size()));
             writer.write(record.name.data(), record.name.size());
@@ -201,16 +212,18 @@ void save(const std::string& path, const Checkpoint& checkpoint) {
             writer.write(values.data(), values.size() * sizeof(float));
         }
         writer.pod(checkpoint.optimizer_step);
-        writer.pod(static_cast<std::uint64_t>(checkpoint.optimizer_first_moment.size()));
-        for (std::size_t i = 0; i < checkpoint.optimizer_first_moment.size(); ++i) {
-            const auto& first = checkpoint.optimizer_first_moment[i];
-            const auto& second = checkpoint.optimizer_second_moment[i];
-            if (first.size() != second.size()) {
-                throw std::invalid_argument("optimizer moment sizes differ for one parameter");
+        const auto moment_count = source ? count : checkpoint.optimizer_first_moment.size();
+        writer.pod(static_cast<std::uint64_t>(moment_count));
+        for (std::size_t i = 0; i < moment_count; ++i) {
+            writer.pod(static_cast<std::uint64_t>(sizes[i]));
+            for (bool second : {false, true}) {
+                std::vector<float> fetched;
+                if (source) fetched = source->moment(i, second);
+                const auto& values = source ? fetched : (second ? checkpoint.optimizer_second_moment[i]
+                                                                 : checkpoint.optimizer_first_moment[i]);
+                if (values.size() != sizes[i]) throw std::invalid_argument("optimizer size mismatch");
+                writer.write(values.data(), values.size() * sizeof(float));
             }
-            writer.pod(static_cast<std::uint64_t>(first.size()));
-            writer.write(first.data(), first.size() * sizeof(float));
-            writer.write(second.data(), second.size() * sizeof(float));
         }
         const auto checksum = writer.checksum();
         writer.write_unchecked(&checksum, sizeof(checksum));
@@ -234,6 +247,15 @@ void save(const std::string& path, const Checkpoint& checkpoint) {
     }
     error.clear();
     std::filesystem::remove(backup, error);
+}
+
+void save(const std::string& path, const Checkpoint& checkpoint) {
+    validate_records(checkpoint);
+    write_checkpoint(path, checkpoint, nullptr);
+}
+
+void save_streamed(const std::string& path, const Checkpoint& metadata, const TensorSource& source) {
+    write_checkpoint(path, metadata, &source);
 }
 
 std::uint64_t stored_step(const std::string& path) {
@@ -260,7 +282,7 @@ std::uint64_t stored_step(const std::string& path) {
     return step;
 }
 
-Checkpoint load(const std::string& path) {
+static Checkpoint read_checkpoint(const std::string& path, const TensorSink* sink) {
     Reader reader(path);
     char magic[sizeof(kMagic)]{};
     reader.read(magic, sizeof(magic));
@@ -298,6 +320,8 @@ Checkpoint load(const std::string& path) {
     if (tensor_count == 0 || tensor_count > kMaxTensorCount) {
         throw std::invalid_argument("checkpoint tensor count is invalid");
     }
+    if (sink && sink->count != tensor_count) throw std::invalid_argument("parameter count mismatch");
+    std::vector<std::uint64_t> sizes;
     std::unordered_set<std::string> names;
     for (std::uint64_t index = 0; index < tensor_count; ++index) {
         const auto name_bytes = reader.pod<std::uint64_t>();
@@ -336,16 +360,18 @@ Checkpoint load(const std::string& path) {
             shape.push_back(static_cast<std::size_t>(dimension));
         }
         record.tensor = tensor::Tensor::from_vector(std::move(shape), std::move(values));
-        checkpoint.parameters.push_back(std::move(record));
+        sizes.push_back(element_count);
+        if (sink) sink->parameter(index, record);
+        else checkpoint.parameters.push_back(std::move(record));
     }
     checkpoint.optimizer_step = reader.pod<std::uint64_t>();
     const auto moment_count = reader.pod<std::uint64_t>();
-    if (moment_count != 0 && moment_count != tensor_count) {
+    if ((sink || moment_count != 0) && moment_count != tensor_count) {
         throw std::invalid_argument("checkpoint optimizer moments do not cover every parameter");
     }
     for (std::uint64_t index = 0; index < moment_count; ++index) {
         const auto count = reader.pod<std::uint64_t>();
-        if (count != checkpoint.parameters[static_cast<std::size_t>(index)].tensor.numel()) {
+        if (count != sizes[index]) {
             throw std::invalid_argument("checkpoint optimizer moment size does not match its parameter");
         }
         if (count > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
@@ -356,12 +382,13 @@ Checkpoint load(const std::string& path) {
             reader.remaining() - byte_count < sizeof(std::uint64_t) + sizeof(kMagic)) {
             throw std::invalid_argument("checkpoint optimizer state is truncated");
         }
-        std::vector<float> first(static_cast<std::size_t>(count));
-        std::vector<float> second(static_cast<std::size_t>(count));
-        reader.read(first.data(), byte_count);
-        reader.read(second.data(), byte_count);
-        checkpoint.optimizer_first_moment.push_back(std::move(first));
-        checkpoint.optimizer_second_moment.push_back(std::move(second));
+        for (bool second : {false, true}) {
+            std::vector<float> values(static_cast<std::size_t>(count));
+            reader.read(values.data(), byte_count);
+            if (sink) sink->moment(index, second, values);
+            else if (second) checkpoint.optimizer_second_moment.push_back(std::move(values));
+            else checkpoint.optimizer_first_moment.push_back(std::move(values));
+        }
     }
     // The stored checksum is excluded from its own digest, so it is read unchecked.
     const auto stored_checksum = reader.pod_unchecked<std::uint64_t>();
@@ -377,6 +404,12 @@ Checkpoint load(const std::string& path) {
         throw std::invalid_argument("checkpoint checksum mismatch; the file is corrupt");
     }
     return checkpoint;
+}
+
+Checkpoint load(const std::string& path) { return read_checkpoint(path, nullptr); }
+
+Checkpoint load_streamed(const std::string& path, const TensorSink& sink) {
+    return read_checkpoint(path, &sink);
 }
 
 } // namespace chimera::checkpoint

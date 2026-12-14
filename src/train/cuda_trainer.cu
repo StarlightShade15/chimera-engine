@@ -3,7 +3,12 @@
 #include "chimera/model/model.hpp"
 #include "chimera/train/trainable_model.hpp"
 
+#include "cuda_memory.hpp"
+
+#include <cuda_fp16.h>
 #include <cublas_v2.h>
+#include <sstream>
+#include <set>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -27,26 +32,12 @@
 // rewriting all of its raw host accesses. A duplicated path that can be diffed against
 // the tape is the smaller risk, and `chimera_gpu_train --check` performs that diff.
 //
-// Fidelity notes, so nothing here is a silent approximation:
-//   * FP32 throughout, including the double-precision accumulators the CPU path uses
-//     for norms and the DeltaNet gate reductions
-//   * the DeltaNet state keeps the CPU [di * head_dim + dv] layout and the same
-//     reverse adjoint, including recomputing the previous state from the saved history
-//   * the windowed GQA uses the same sorted, de-duplicated position set, so padded
-//     rows and the local/historical overlap are identical
-//   * the Engram gather uses model::EngramMemory::hash_ngram directly, so the row
-//     mapping cannot drift
-//
-// Documented limits:
-//   * the DeltaNet forward and backward run one thread per (batch, head). That is the
-//     mapping that is provably identical to the CPU recursion, not the fastest one;
-//     the 64-wide state recurrence has no cross-position parallelism to exploit
-//   * the DeltaNet adjoint needs every intermediate state, so history is
-//     batch * heads * sequence * head_dim^2 floats per layer
-//   * no BF16 and no tensor cores; Pascal has neither
+// Computation uses FP32. Reduced storage precision is opt-in. Replicas share
+// one host initialization and synchronize at the global optimizer boundary.
 
 namespace chimera::train {
 namespace {
+using namespace detail;
 
 constexpr float kDeltaEpsilon = 1.0e-6F;
 constexpr int kThreads = 256;
@@ -67,10 +58,85 @@ void check_blas(int status, const char* what) {
     }
 }
 
-cublasHandle_t& blas() {
-    static cublasHandle_t handle = nullptr;
-    if (handle == nullptr) check_blas(cublasCreate(&handle), "create");
-    return handle;
+// The GEMM wrappers run on the calling thread with the active replica's handle.
+thread_local cublasHandle_t active_blas = nullptr;
+cublasHandle_t blas() { return active_blas; }
+
+struct DeviceScope {
+    int previous = 0;
+    cublasHandle_t old = active_blas;
+    explicit DeviceScope(int id) {
+        check(cudaGetDevice(&previous), "get device");
+        check(cudaSetDevice(id), "select device");
+    }
+    ~DeviceScope() { cudaSetDevice(previous); active_blas = old; }
+};
+
+struct Resources {
+    int id;
+    cublasHandle_t handle = nullptr;
+    cudaStream_t copies = nullptr;
+    cudaEvent_t ready[2]{}, consumed[2]{};
+    std::vector<void*> allocations, pinned;
+    explicit Resources(int device) : id(device) {}
+    void select() const {
+        check(cudaSetDevice(id), "select replica");
+        active_blas = handle;
+    }
+    void init() {
+        select();
+        check_blas(cublasCreate(&handle), "create");
+        check(cudaStreamCreateWithFlags(&copies, cudaStreamNonBlocking), "transfer stream");
+        for (int i = 0; i < 2; ++i) {
+            check(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming), "ready event");
+            check(cudaEventCreateWithFlags(&consumed[i], cudaEventDisableTiming), "reuse event");
+        }
+    }
+    cudaError_t allocate(void** ptr, std::size_t n) {
+        allocations.push_back(nullptr);
+        auto status = cudaMalloc(&allocations.back(), n);
+        *ptr = allocations.back();
+        return status;
+    }
+    float* pin(std::size_t bytes) {
+        pinned.push_back(nullptr);
+        check(cudaHostAlloc(&pinned.back(), bytes, cudaHostAllocPortable), "pin offload buffer");
+        return static_cast<float*>(pinned.back());
+    }
+    ~Resources() {
+        int prior = 0;
+        cudaGetDevice(&prior);
+        cudaSetDevice(id);
+        if (copies) cudaStreamSynchronize(copies);
+        for (auto ptr : allocations) if (ptr) cudaFree(ptr);
+        for (auto ptr : pinned) if (ptr) cudaFreeHost(ptr);
+        for (auto e : ready) if (e) cudaEventDestroy(e);
+        for (auto e : consumed) if (e) cudaEventDestroy(e);
+        if (copies) cudaStreamDestroy(copies);
+        if (handle) cublasDestroy(handle);
+        cudaSetDevice(prior);
+    }
+};
+
+__global__ void sum_chunk(float* dst, const float* src, std::size_t n) {
+    for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) dst[i] += src[i];
+}
+
+__global__ void checkpoint_convert(float* data, unsigned short* packed, std::size_t n,
+                                   bool save, bool bf16) {
+    for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
+         i += gridDim.x * blockDim.x) {
+        if (save) {
+            unsigned bits = __float_as_uint(data[i]);
+            packed[i] = bf16 ? static_cast<unsigned short>(
+                (bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16) :
+                __half_as_ushort(__float2half_rn(data[i]));
+        } else {
+            data[i] = bf16 ? __uint_as_float(static_cast<unsigned>(packed[i]) << 16)
+                           : __half2float(__ushort_as_half(packed[i]));
+        }
+    }
 }
 
 // Row-major C[m,n] = A[m,k] * B[k,n] + beta * C, through the column-major
@@ -334,6 +400,9 @@ __global__ void xent_forward_kernel(float* loss, float* d_logits, const float* l
     }
     const float sum = scratch[0];
     const float log_sum = logf(sum) + maximum;
+    // The gradient overwrites logits. Read the label before any lane writes.
+    const float label = (threadIdx.x == 0 && valid) ? source[target] : 0.f;
+    __syncthreads();
 
     for (int c = threadIdx.x; c < columns; c += threads) {
         float probability = expf(source[c] - maximum) / sum;
@@ -341,7 +410,7 @@ __global__ void xent_forward_kernel(float* loss, float* d_logits, const float* l
         gradient[c] = valid ? probability * inv_count : 0.0F;
     }
     if (threadIdx.x == 0 && valid) {
-        atomicAdd(loss, (log_sum - source[target]) * inv_count);
+        atomicAdd(loss, (log_sum - label) * inv_count);
     }
 }
 
@@ -796,11 +865,10 @@ __global__ void deltanet_backward_kernel(
 
     extern __shared__ float shared[];
     float* adjoint = shared;                        // this lane's column of dS
-    float* state_a = adjoint + head_dim * pitch;
-    float* state_b = state_a + head_dim * pitch;
-    float* buffers[2] = {state_a, state_b};
-    int current_slot = 0;
-    float* normalized_q = state_b + head_dim * pitch;
+    // Read S_pos directly from history. Only S_prev and dS need shared
+    // storage, including on devices with a 48 KiB per-block limit.
+    float* previous = adjoint + head_dim * pitch;
+    float* normalized_q = previous + head_dim * pitch;
     float* normalized_k = normalized_q + head_dim;
     float* residual = normalized_k + head_dim;
     float* dy = residual + head_dim;
@@ -812,17 +880,6 @@ __global__ void deltanet_backward_kernel(
     float* gate_gamma = gate_beta + head_dim;
 
     for (int di = 0; di < head_dim; ++di) adjoint[di * pitch + dv] = 0.0F;
-    // S_{length-1} is the first state the backward needs, and it becomes S_pos for the
-    // next iteration, so stage it once before the loop.
-    {
-        const std::size_t block_base =
-            (static_cast<std::size_t>(b) * heads + head) * sequence;
-        const float* last_global = history + (block_base + length - 1) * state_size;
-#pragma unroll 8
-        for (int di = 0; di < head_dim; ++di) {
-            state_a[di * pitch + dv] = last_global[di * head_dim + dv];
-        }
-    }
     __syncthreads();
 
     const int width = heads * head_dim;
@@ -836,11 +893,7 @@ __global__ void deltanet_backward_kernel(
         const std::size_t block_base =
             (static_cast<std::size_t>(b) * heads + head) * sequence;
         const bool has_previous = pos > 0;
-        // S_pos is already in the buffer the previous iteration left behind, so only
-        // S_{pos-1} is read: the backward touches each state once instead of twice, which
-        // is 67 MB per layer per step at batch 8.
-        float* current = buffers[current_slot];
-        float* previous = buffers[1 - current_slot];
+        const float* current = history + (block_base + pos) * state_size;
 
         float squares_q = 0.0F;
         float squares_k = 0.0F;
@@ -857,7 +910,7 @@ __global__ void deltanet_backward_kernel(
         normalized_q[dv] = queries[base + dv] * scale_q;
         normalized_k[dv] = keys[base + dv] * scale_k;
 
-        // Stage S_{pos-1} into the other buffer while this iteration reads S_pos.
+        // Stage S_{pos-1} for both column and row products.
         if (has_previous) {
             const float* previous_global = history + (block_base + pos - 1) * state_size;
 #pragma unroll 8
@@ -879,7 +932,7 @@ __global__ void deltanet_backward_kernel(
         float result = 0.0F;
 #pragma unroll 8
         for (int di = 0; di < head_dim; ++di) {
-            result += normalized_q[di] * current[di * pitch + dv];
+            result += normalized_q[di] * current[di * head_dim + dv];
         }
         const float upstream = d_out[base + dv];
         const float gate_value = gates[base + dv];
@@ -924,7 +977,7 @@ __global__ void deltanet_backward_kernel(
             float sum_q = 0.0F;
             float sum_residual = 0.0F;
             for (int d = 0; d < head_dim; ++d) {
-                sum_q += current[dv * pitch + d] * dy[d];
+                sum_q += current[dv * head_dim + d] * dy[d];
                 sum_residual += adjoint[dv * pitch + d] * residual[d];
             }
             float sum_k = sum_residual * beta_gate;
@@ -990,7 +1043,6 @@ __global__ void deltanet_backward_kernel(
             adjoint[di * pitch + dv] =
                 decay_gate * adjoint[di * pitch + dv] - normalized_k[di] * dr[dv];
         }
-        current_slot ^= 1;
         __syncthreads();
     }
 }
@@ -1190,6 +1242,9 @@ struct TrainParam {
     float* grad = nullptr;
     float* first = nullptr;
     float* second = nullptr;
+    float* host_weight = nullptr;
+    Moment moments[2];
+    bool owned = false;
 };
 
 struct Saved {
@@ -1254,7 +1309,24 @@ struct Backward {
 
 }  // namespace
 
-struct CudaTrainer::Impl {
+namespace {
+struct Replica {
+    Resources device;
+    const Plan& plan;
+    std::size_t rank;
+    std::vector<Replica*> team;
+    std::vector<std::vector<std::size_t>> layer_indices;
+    std::vector<float*> checkpoints;
+    std::vector<float*> host_saved;
+    char* staging = nullptr;
+    float* moment_stage = nullptr;
+    std::size_t layer_base = 0, peak = 0;
+    void prefetch(std::size_t layer);
+    void activate(std::size_t layer, bool reverse);
+    void finish(std::size_t layer);
+    float* layer_forward(std::size_t layer, float* dh, bool save_history);
+    void checkpoint(std::size_t layer, float* dh, bool save);
+    float inv_count = 0;
     CudaTrainConfig cfg;
     model::ChimeraConfig mc;
     std::size_t batch = 0;
@@ -1272,7 +1344,6 @@ struct CudaTrainer::Impl {
     std::size_t factor = 0;
     std::size_t attn_capacity = 0;
     std::size_t total_parameters = 0;
-    std::uint64_t step = 0;
 
     std::vector<TrainParam> params;
     std::unordered_map<std::string, std::size_t> index;
@@ -1326,8 +1397,8 @@ struct CudaTrainer::Impl {
     void start_marks();
     void mark(double& slot);
 
-    explicit Impl(const CudaTrainConfig& config);
-    ~Impl();
+    Replica(const CudaTrainConfig& config, std::size_t r, const Plan& layout,
+            const TrainableChimera& host);
 
     float* alloc(std::size_t count);
     float* alloc0(std::size_t count);
@@ -1346,10 +1417,7 @@ struct CudaTrainer::Impl {
     double gradient_norm(bool* finite);
     void update(float learning_rate, double bias1, double bias2);
     void clear_gradients();
-    CudaStepStats run_step(const std::vector<std::uint32_t>& flat_ids,
-                           const std::vector<std::int64_t>& flat_targets,
-                           std::int64_t ignore, bool apply_update,
-                           const std::vector<int>& host_lengths);
+
 };
 
 namespace {
@@ -1366,8 +1434,13 @@ std::string shape_string(const std::vector<std::size_t>& shape) {
 
 }  // namespace
 
-CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.model) {
-    if (!available()) throw std::runtime_error("no CUDA device is available");
+Replica::Replica(const CudaTrainConfig& config, std::size_t r, const Plan& layout,
+                 const TrainableChimera& host)
+    : device(config.devices[r]), plan(layout), rank(r), cfg(config), mc(config.model) {
+    device.init();
+    cfg.batch = layout.micro;
+    cfg.arena_bytes = plan.budgets[rank].arena;
+
     if (cfg.batch == 0 || cfg.sequence == 0) {
         throw std::invalid_argument("CUDA training batch and sequence must be positive");
     }
@@ -1390,9 +1463,6 @@ CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.
             "CUDA DeltaNet keeps per-row vectors in fixed 64-wide arrays; head_dim above 64 "
             "is not supported");
     }
-    if (cfg.arena_bytes < (16ull << 20)) {
-        throw std::invalid_argument("CUDA training arena must be at least 16 MiB");
-    }
     batch = cfg.batch;
     sequence = cfg.sequence;
     rows = batch * sequence;
@@ -1408,21 +1478,6 @@ CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.
     factor = mc.engram_factor_size;
     historical_count = static_cast<int>(mc.historical_attention_blocks.size());
 
-    check(cudaSetDevice(0), "set device");
-    // The DeltaNet backward keeps the adjoint and both staged states in dynamic shared
-    // memory: 3 * head_dim * (head_dim + 1) + 9 * head_dim floats. At head_dim 64 that is
-    // 51 KiB, above the 48 KiB default, so the kernel needs the larger carve-out. Pascal
-    // allows 96 KiB.
-    {
-        const std::size_t backward_shared =
-            3 * head_dim * (head_dim + 1) + 9 * head_dim;
-        if (backward_shared * sizeof(float) > 48ull * 1024ull) {
-            check(cudaFuncSetAttribute(deltanet_backward_kernel,
-                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       static_cast<int>(backward_shared * sizeof(float))),
-                  "reserve DeltaNet backward shared memory");
-        }
-    }
     const std::size_t per_position = mc.local_attention_window +
                                      mc.historical_attention_blocks.size() *
                                          mc.historical_block_size;
@@ -1436,7 +1491,11 @@ CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.
 
     // Same initialisation as the CPU model, so --check starts from identical weights.
     {
-        TrainableChimera host(mc, cfg.seed, 8ull * 1024ull * 1024ull * 1024ull);
+        layer_indices.resize(layers);
+        if (plan.budgets[rank].staging)
+            check(device.allocate(reinterpret_cast<void**>(&staging), plan.budgets[rank].staging),
+                  "prefetch slots");
+        if (cfg.offload_optimizer) moment_stage = device.pin(2 * chunk * sizeof(float));
         params.reserve(host.parameters().size());
         for (const auto& parameter : host.parameters()) {
             TrainParam entry;
@@ -1447,66 +1506,65 @@ CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.
             if (entry.count == 0) {
                 throw std::runtime_error("parameter " + entry.name + " has no elements");
             }
-            check(cudaMalloc(reinterpret_cast<void**>(&entry.value),
-                             entry.count * sizeof(float)),
-                  "malloc parameter");
-            check(cudaMalloc(reinterpret_cast<void**>(&entry.grad),
-                             entry.count * sizeof(float)),
-                  "malloc gradient");
-            check(cudaMalloc(reinterpret_cast<void**>(&entry.first),
-                             entry.count * sizeof(float)),
-                  "malloc first moment");
-            check(cudaMalloc(reinterpret_cast<void**>(&entry.second),
-                             entry.count * sizeof(float)),
-                  "malloc second moment");
-            check(cudaMemset(entry.grad, 0, entry.count * sizeof(float)), "clear gradient");
-            check(cudaMemset(entry.first, 0, entry.count * sizeof(float)), "clear moment");
-            check(cudaMemset(entry.second, 0, entry.count * sizeof(float)), "clear moment");
-            upload(parameter->value.data().data(), entry.value,
-                   entry.count * sizeof(float));
+            const auto& t = plan.tensors[params.size()];
+            entry.owned = t.owner == rank;
+            const auto bytes = entry.count * sizeof(float);
+            const auto allocate = [&](float*& pointer) {
+                check(device.allocate(reinterpret_cast<void**>(&pointer), bytes), "parameter buffer");
+                check(cudaMemset(pointer, 0, bytes), "initialize buffer");
+            };
+            if (t.layer < layers) layer_indices[t.layer].push_back(params.size());
+            if (t.layer == layers || (entry.owned && !cfg.offload_weights)) {
+                allocate(entry.value);
+                upload(parameter->value.data().data(), entry.value, bytes);
+            } else if (entry.owned) {
+                entry.host_weight = device.pin(bytes);
+                std::memcpy(entry.host_weight, parameter->value.data().data(), bytes);
+            }
+            allocate(entry.grad);
+            if (entry.owned) {
+                if (cfg.offload_optimizer) {
+                    for (auto& m : entry.moments) m.resize(entry.count, cfg.compress_moments);
+                } else {
+                    allocate(entry.first);
+                    allocate(entry.second);
+                }
+            }
             index.emplace(entry.name, params.size());
             total_parameters += entry.count;
             params.push_back(std::move(entry));
         }
     }
 
-    // A rented card is often not empty. A previous run can leave an orphaned context, or
-    // another tenant can hold the memory, and a bare cudaMalloc failure says nothing about
-    // which. Report what is actually free.
-    {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        check(cudaMemGetInfo(&free_bytes, &total_bytes), "query device memory");
-        if (cfg.arena_bytes > free_bytes) {
-            throw std::runtime_error(
-                "arena needs " + std::to_string(cfg.arena_bytes >> 20) + " MiB but only " +
-                std::to_string(free_bytes >> 20) + " MiB of " +
-                std::to_string(total_bytes >> 20) +
-                " MiB is free; lower --arena-mb, or if nvidia-smi shows no process for that "
-                "memory the context is orphaned and `sudo fuser -k /dev/nvidia*` (or a reboot) "
-                "is needed to reclaim it");
-        }
-    }
-    check(cudaMalloc(reinterpret_cast<void**>(&arena), cfg.arena_bytes), "malloc arena");
+    checkpoints.resize(layers);
+    host_saved.resize(layers);
+    if (plan.policy == ActivationPolicy::Host)
+        for (std::size_t i = 0; i < layers; ++i)
+            host_saved[i] = device.pin(plan.layer_bytes[i]);
+    check(device.allocate(reinterpret_cast<void**>(&arena), cfg.arena_bytes), "malloc arena");
     arena_bytes = cfg.arena_bytes;
 
     const std::size_t id_bytes = rows * sizeof(std::uint32_t);
     const std::size_t target_bytes = rows * sizeof(long long);
     const std::size_t length_bytes = batch * sizeof(int);
-    check(cudaMalloc(reinterpret_cast<void**>(&ids), id_bytes), "malloc ids");
-    check(cudaMalloc(reinterpret_cast<void**>(&targets), target_bytes), "malloc targets");
-    check(cudaMalloc(reinterpret_cast<void**>(&lengths), length_bytes), "malloc lengths");
-    check(cudaMalloc(reinterpret_cast<void**>(&bigram_rows), rows * sizeof(int)),
+    check(device.allocate(reinterpret_cast<void**>(&ids), id_bytes), "malloc ids");
+    check(device.allocate(reinterpret_cast<void**>(&targets), target_bytes), "malloc targets");
+    check(device.allocate(reinterpret_cast<void**>(&lengths), length_bytes), "malloc lengths");
+    check(device.allocate(reinterpret_cast<void**>(&bigram_rows), rows * sizeof(int)),
           "malloc bigram rows");
-    check(cudaMalloc(reinterpret_cast<void**>(&trigram_rows), rows * sizeof(int)),
+    check(device.allocate(reinterpret_cast<void**>(&trigram_rows), rows * sizeof(int)),
           "malloc trigram rows");
-    check(cudaMalloc(reinterpret_cast<void**>(&loss), sizeof(float)), "malloc loss");
-    check(cudaMalloc(reinterpret_cast<void**>(&norm_sum), sizeof(double)), "malloc norm");
-    check(cudaMalloc(reinterpret_cast<void**>(&nonfinite), sizeof(int)), "malloc flag");
+    check(device.allocate(reinterpret_cast<void**>(&loss), sizeof(float)), "malloc loss");
+    check(device.allocate(reinterpret_cast<void**>(&norm_sum), sizeof(double)), "malloc norm");
+    check(device.allocate(reinterpret_cast<void**>(&nonfinite), sizeof(int)), "malloc flag");
     if (historical_count > 0) {
-        std::vector<int> host_blocks(mc.historical_attention_blocks.begin(),
-                                     mc.historical_attention_blocks.end());
-        check(cudaMalloc(reinterpret_cast<void**>(&historical_blocks),
+        std::vector<int> host_blocks;
+        for (auto block : mc.historical_attention_blocks) {
+            if (block > std::numeric_limits<int>::max() / mc.historical_block_size)
+                throw std::invalid_argument("attention block exceeds CUDA index range");
+            host_blocks.push_back(static_cast<int>(block));
+        }
+        check(device.allocate(reinterpret_cast<void**>(&historical_blocks),
                          host_blocks.size() * sizeof(int)),
               "malloc historical blocks");
         upload(host_blocks.data(), historical_blocks, host_blocks.size() * sizeof(int));
@@ -1518,16 +1576,16 @@ CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.
     }
     if (has_attention) {
         const std::size_t slots = rows * heads * attn_capacity;
-        check(cudaMalloc(reinterpret_cast<void**>(&attn_positions), slots * sizeof(int)),
+        check(device.allocate(reinterpret_cast<void**>(&attn_positions), slots * sizeof(int)),
               "malloc attention positions");
-        check(cudaMalloc(reinterpret_cast<void**>(&attn_scratch), slots * sizeof(float)),
+        check(device.allocate(reinterpret_cast<void**>(&attn_scratch), slots * sizeof(float)),
               "malloc attention scratch");
         // Dense [b][head][i][j] pairs. These are what let the query and key/value gradient
         // passes be gathers instead of atomics.
         const std::size_t dense = rows * heads * sequence;
-        check(cudaMalloc(reinterpret_cast<void**>(&attn_dense_p), dense * sizeof(float)),
+        check(device.allocate(reinterpret_cast<void**>(&attn_dense_p), dense * sizeof(float)),
               "malloc attention probabilities");
-        check(cudaMalloc(reinterpret_cast<void**>(&attn_dense_w), dense * sizeof(float)),
+        check(device.allocate(reinterpret_cast<void**>(&attn_dense_w), dense * sizeof(float)),
               "malloc attention weights");
     }
 
@@ -1535,30 +1593,8 @@ CudaTrainer::Impl::Impl(const CudaTrainConfig& config) : cfg(config), mc(config.
     work.resize(layers);
 }
 
-CudaTrainer::Impl::~Impl() {
-    for (auto& entry : params) {
-        if (entry.value != nullptr) cudaFree(entry.value);
-        if (entry.grad != nullptr) cudaFree(entry.grad);
-        if (entry.first != nullptr) cudaFree(entry.first);
-        if (entry.second != nullptr) cudaFree(entry.second);
-    }
-    if (arena != nullptr) cudaFree(arena);
-    if (ids != nullptr) cudaFree(ids);
-    if (targets != nullptr) cudaFree(targets);
-    if (lengths != nullptr) cudaFree(lengths);
-    if (bigram_rows != nullptr) cudaFree(bigram_rows);
-    if (trigram_rows != nullptr) cudaFree(trigram_rows);
-    if (historical_blocks != nullptr) cudaFree(historical_blocks);
-    if (attn_positions != nullptr) cudaFree(attn_positions);
-    if (attn_scratch != nullptr) cudaFree(attn_scratch);
-    if (attn_dense_p != nullptr) cudaFree(attn_dense_p);
-    if (attn_dense_w != nullptr) cudaFree(attn_dense_w);
-    if (loss != nullptr) cudaFree(loss);
-    if (norm_sum != nullptr) cudaFree(norm_sum);
-    if (nonfinite != nullptr) cudaFree(nonfinite);
-}
 
-float* CudaTrainer::Impl::alloc(std::size_t count) {
+float* Replica::alloc(std::size_t count) {
     if (count == 0) return reinterpret_cast<float*>(arena + arena_used);
     std::size_t bytes = count * sizeof(float);
     bytes = (bytes + 255) & ~static_cast<std::size_t>(255);
@@ -1575,47 +1611,48 @@ float* CudaTrainer::Impl::alloc(std::size_t count) {
     }
     auto* pointer = reinterpret_cast<float*>(arena + arena_used);
     arena_used += bytes;
+    peak = std::max(peak, arena_used);
     return pointer;
 }
 
-float* CudaTrainer::Impl::alloc0(std::size_t count) {
+float* Replica::alloc0(std::size_t count) {
     float* pointer = alloc(count);
     zero(pointer, count);
     return pointer;
 }
 
-void CudaTrainer::Impl::zero(float* data, std::size_t count) {
+void Replica::zero(float* data, std::size_t count) {
     if (count == 0) return;
     zero_kernel<<<blocks_for(count), kThreads>>>(data, count);
 }
 
-void CudaTrainer::Impl::upload(const void* source, void* destination, std::size_t bytes) {
+void Replica::upload(const void* source, void* destination, std::size_t bytes) {
     check(cudaMemcpy(destination, source, bytes, cudaMemcpyHostToDevice), "upload");
 }
 
-void CudaTrainer::Impl::download(void* destination, const void* source, std::size_t bytes) {
+void Replica::download(void* destination, const void* source, std::size_t bytes) {
     check(cudaMemcpy(destination, source, bytes, cudaMemcpyDeviceToHost), "download");
 }
 
-TrainParam& CudaTrainer::Impl::param(const std::string& name) {
+TrainParam& Replica::param(const std::string& name) {
     const auto entry = index.find(name);
     if (entry == index.end()) throw std::out_of_range("no CUDA parameter named " + name);
     return params[entry->second];
 }
 
-const TrainParam& CudaTrainer::Impl::param(const std::string& name) const {
+const TrainParam& Replica::param(const std::string& name) const {
     const auto entry = index.find(name);
     if (entry == index.end()) throw std::out_of_range("no CUDA parameter named " + name);
     return params[entry->second];
 }
 
-void CudaTrainer::Impl::start_marks() {
+void Replica::start_marks() {
     if (!cfg.profile_sections) return;
     check(cudaDeviceSynchronize(), "profile sync");
     last_mark = std::chrono::steady_clock::now();
 }
 
-void CudaTrainer::Impl::mark(double& slot) {
+void Replica::mark(double& slot) {
     if (!cfg.profile_sections) return;
     check(cudaDeviceSynchronize(), "profile sync");
     const auto now = std::chrono::steady_clock::now();
@@ -1623,13 +1660,17 @@ void CudaTrainer::Impl::mark(double& slot) {
     last_mark = now;
 }
 
-void CudaTrainer::Impl::ensure_backward_buffers() {
+void Replica::ensure_backward_buffers() {
     if (buffers_ready) return;
     d_tail_hidden = alloc(rows * hidden);
     d_tail_final = alloc(rows * hidden);
     d_tail_memory = alloc(rows * hidden);
     d_features = alloc(rows * factor);
+    // Layer gradients die before the next layer starts. d_next is the
+    // exception and alternates with d_tail_hidden in backward().
+    const auto base = arena_used;
     for (std::size_t layer_index = 0; layer_index < layers; ++layer_index) {
+        arena_used = base;
         Backward& g = work[layer_index];
         const bool deltanet = mc.layer_pattern[layer_index] == model::LayerType::DeltaNet;
         g.d_updated = alloc(rows * hidden);
@@ -1670,7 +1711,209 @@ void CudaTrainer::Impl::ensure_backward_buffers() {
     buffers_ready = true;
 }
 
-void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
+// Two slots are enough because layers execute in order. The copy stream
+// waits until the compute stream has consumed the previous occupant.
+void Replica::prefetch(std::size_t layer) {
+    if (!staging) return;
+    auto slot = layer % 2;
+    check(cudaStreamWaitEvent(device.copies, device.consumed[slot], 0), "reuse weights");
+    for (auto i : layer_indices[layer]) {
+        auto& dst = params[i];
+        if (dst.owned && !cfg.offload_weights) continue;
+        const auto& t = plan.tensors[i];
+        auto& owner = *team[t.owner];
+        auto& src = owner.params[i];
+        dst.value = reinterpret_cast<float*>(staging + slot * (plan.budgets[rank].staging / 2)
+                                             + t.offset);
+        const auto bytes = dst.count * sizeof(float);
+        if (src.host_weight) {
+            check(cudaMemcpyAsync(dst.value, src.host_weight, bytes, cudaMemcpyHostToDevice,
+                                  device.copies), "prefetch host weights");
+        } else {
+            check(cudaMemcpyPeerAsync(dst.value, device.id, src.value, owner.device.id,
+                                      bytes, device.copies), "prefetch peer weights");
+        }
+        section.transferred_bytes += bytes;
+    }
+    check(cudaEventRecord(device.ready[slot], device.copies), "record weights ready");
+}
+
+void Replica::activate(std::size_t layer, bool reverse) {
+    if (!staging) return;
+    check(cudaStreamWaitEvent(nullptr, device.ready[layer % 2], 0), "wait for layer weights");
+    if (reverse && layer) prefetch(layer - 1);
+    if (!reverse && layer + 1 < layers) prefetch(layer + 1);
+}
+
+void Replica::finish(std::size_t layer) {
+    if (staging) check(cudaEventRecord(device.consumed[layer % 2]), "release layer weights");
+}
+
+void Replica::checkpoint(std::size_t layer, float* dh, bool save) {
+    auto cp = checkpoints[layer];
+    if (cfg.checkpoint_storage == Storage::Float32) {
+        check(cudaMemcpyAsync(save ? cp : dh, save ? dh : cp, rows * hidden * sizeof(float),
+                             cudaMemcpyDeviceToDevice), "copy checkpoint");
+    } else {
+        checkpoint_convert<<<blocks_for(rows * hidden), kThreads>>>(
+            dh, reinterpret_cast<unsigned short*>(cp), rows * hidden, save,
+            cfg.checkpoint_storage == Storage::BFloat16);
+    }
+}
+
+float* Replica::layer_forward(std::size_t layer, float* dh, bool save_history) {
+    Saved& s = saved[layer];
+    const std::string prefix = "layers." + std::to_string(layer) + ".";
+    s.hidden = dh;
+    s.normed = alloc(rows * hidden);
+    s.rstd1 = alloc(rows);
+    rmsnorm_forward_kernel<<<static_cast<int>(rows), kThreads>>>(
+        s.normed, s.rstd1, dh, param(prefix + "norm1").value,
+        static_cast<int>(rows), static_cast<int>(hidden), mc.rms_epsilon);
+    s.gates = alloc(rows * 3);
+    s.scores = alloc(rows);
+    controller_forward_kernel<<<blocks_for(rows), kThreads>>>(
+        s.gates, s.scores, s.normed, param("controller.scorer").value,
+        param("controller.slopes").value, param("controller.layer_logits").value,
+        static_cast<int>(layer), static_cast<int>(rows), static_cast<int>(hidden));
+
+    if (mc.layer_pattern[layer] == model::LayerType::DeltaNet) {
+        const std::size_t dwidth = delta_heads * head_dim;
+        s.qp = alloc(rows * dwidth);
+        s.kp = alloc(rows * dwidth);
+        s.vp = alloc(rows * dwidth);
+        s.zp = alloc(rows * dwidth);
+        s.betap = alloc(rows * delta_heads);
+        s.decayp = alloc(rows * delta_heads);
+        gemm_nn(s.normed, param(prefix + "deltanet.q").value, s.qp,
+                static_cast<int>(rows), static_cast<int>(dwidth),
+                static_cast<int>(hidden));
+        gemm_nn(s.normed, param(prefix + "deltanet.k").value, s.kp,
+                static_cast<int>(rows), static_cast<int>(dwidth),
+                static_cast<int>(hidden));
+        gemm_nn(s.normed, param(prefix + "deltanet.v").value, s.vp,
+                static_cast<int>(rows), static_cast<int>(dwidth),
+                static_cast<int>(hidden));
+        gemm_nn(s.normed, param(prefix + "deltanet.z").value, s.zp,
+                static_cast<int>(rows), static_cast<int>(dwidth),
+                static_cast<int>(hidden));
+        gemm_nn(s.normed, param(prefix + "deltanet.beta").value, s.betap,
+                static_cast<int>(rows), static_cast<int>(delta_heads),
+                static_cast<int>(hidden));
+        gemm_nn(s.normed, param(prefix + "deltanet.decay").value, s.decayp,
+                static_cast<int>(rows), static_cast<int>(delta_heads),
+                static_cast<int>(hidden));
+
+        s.cq = alloc(rows * dwidth);
+        s.ck = alloc(rows * dwidth);
+        s.cv = alloc(rows * dwidth);
+        conv_forward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
+            s.cq, s.qp, param(prefix + "deltanet.q_conv").value,
+            static_cast<int>(batch), static_cast<int>(sequence),
+            static_cast<int>(dwidth), static_cast<int>(mc.delta_kernel_size), lengths);
+        conv_forward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
+            s.ck, s.kp, param(prefix + "deltanet.k_conv").value,
+            static_cast<int>(batch), static_cast<int>(sequence),
+            static_cast<int>(dwidth), static_cast<int>(mc.delta_kernel_size), lengths);
+        conv_forward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
+            s.cv, s.vp, param(prefix + "deltanet.v_conv").value,
+            static_cast<int>(batch), static_cast<int>(sequence),
+            static_cast<int>(dwidth), static_cast<int>(mc.delta_kernel_size), lengths);
+
+        const std::size_t state_size = head_dim * head_dim;
+        const std::size_t history_floats = batch * delta_heads * sequence * state_size;
+        s.history = save_history ? alloc(history_floats) : nullptr;
+        s.mixed_input = alloc0(rows * dwidth);
+        const int shared_bytes =
+            static_cast<int>((state_size + 2 * head_dim) * sizeof(float));
+        deltanet_forward_kernel<<<static_cast<int>(batch * delta_heads),
+                                  static_cast<int>(head_dim), shared_bytes>>>(
+            s.mixed_input, s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
+            static_cast<int>(batch), static_cast<int>(sequence),
+            static_cast<int>(delta_heads), static_cast<int>(head_dim),
+            lengths, save_history);
+        s.mixed = alloc(rows * hidden);
+        gemm_nn(s.mixed_input, param(prefix + "deltanet.o").value, s.mixed,
+                static_cast<int>(rows), static_cast<int>(hidden),
+                static_cast<int>(dwidth));
+    } else {
+        const std::size_t qwidth = heads * head_dim;
+        const std::size_t kwidth = kv_heads * head_dim;
+        s.qp = alloc(rows * qwidth);
+        s.kp = alloc(rows * kwidth);
+        s.vp = alloc(rows * kwidth);
+        gemm_nn(s.normed, param(prefix + "attention.q").value, s.qp,
+                static_cast<int>(rows), static_cast<int>(qwidth),
+                static_cast<int>(hidden));
+        gemm_nn(s.normed, param(prefix + "attention.k").value, s.kp,
+                static_cast<int>(rows), static_cast<int>(kwidth),
+                static_cast<int>(hidden));
+        gemm_nn(s.normed, param(prefix + "attention.v").value, s.vp,
+                static_cast<int>(rows), static_cast<int>(kwidth),
+                static_cast<int>(hidden));
+        s.rq = alloc(rows * qwidth);
+        s.rk = alloc(rows * kwidth);
+        rope_forward_kernel<<<blocks_for(rows * qwidth / 2), kThreads>>>(
+            s.rq, s.qp, static_cast<int>(rows), static_cast<int>(sequence),
+            static_cast<int>(heads), static_cast<int>(head_dim), mc.rope_theta);
+        rope_forward_kernel<<<blocks_for(rows * kwidth / 2), kThreads>>>(
+            s.rk, s.kp, static_cast<int>(rows), static_cast<int>(sequence),
+            static_cast<int>(kv_heads), static_cast<int>(head_dim), mc.rope_theta);
+        s.probabilities = alloc(rows * heads * attn_capacity);
+        s.mixed_input = alloc0(rows * qwidth);
+        attention_forward_kernel<<<blocks_for(rows * heads), kThreads>>>(
+            s.mixed_input, s.probabilities, attn_positions, attn_scratch, s.rq, s.rk,
+            s.vp, static_cast<int>(batch), static_cast<int>(sequence),
+            static_cast<int>(heads), static_cast<int>(kv_heads),
+            static_cast<int>(head_dim), static_cast<int>(mc.local_attention_window),
+            historical_blocks, historical_count,
+            static_cast<int>(mc.historical_block_size),
+            static_cast<int>(attn_capacity), lengths);
+        s.mixed = alloc(rows * hidden);
+        gemm_nn(s.mixed_input, param(prefix + "attention.o").value, s.mixed,
+                static_cast<int>(rows), static_cast<int>(hidden),
+                static_cast<int>(qwidth));
+    }
+
+    s.updated = alloc(rows * hidden);
+    residual_mix_forward_kernel<<<blocks_for(rows * hidden), kThreads>>>(
+        s.updated, dh, memory, s.mixed, s.gates, static_cast<int>(rows),
+        static_cast<int>(hidden), 0, 1);
+    s.ffn_input = alloc(rows * hidden);
+    s.rstd2 = alloc(rows);
+    rmsnorm_forward_kernel<<<static_cast<int>(rows), kThreads>>>(
+        s.ffn_input, s.rstd2, s.updated, param(prefix + "norm2").value,
+        static_cast<int>(rows), static_cast<int>(hidden), mc.rms_epsilon);
+    s.fgate = alloc(rows * ffn);
+    s.fup = alloc(rows * ffn);
+    gemm_nn(s.ffn_input, param(prefix + "ffn.gate").value, s.fgate,
+            static_cast<int>(rows), static_cast<int>(ffn), static_cast<int>(hidden));
+    gemm_nn(s.ffn_input, param(prefix + "ffn.up").value, s.fup,
+            static_cast<int>(rows), static_cast<int>(ffn), static_cast<int>(hidden));
+    s.activated = alloc(rows * ffn);
+    s.product = alloc(rows * ffn);
+    silu_forward_kernel<<<blocks_for(rows * ffn), kThreads>>>(
+        s.activated, s.fgate, rows * ffn);
+    multiply_forward_kernel<<<blocks_for(rows * ffn), kThreads>>>(
+        s.product, s.activated, s.fup, rows * ffn);
+    s.ffn_out = alloc(rows * hidden);
+    gemm_nn(s.product, param(prefix + "ffn.down").value, s.ffn_out,
+            static_cast<int>(rows), static_cast<int>(hidden), static_cast<int>(ffn));
+    s.gates2 = alloc(rows * 3);
+    s.scores2 = alloc(rows);
+    controller_forward_kernel<<<blocks_for(rows), kThreads>>>(
+        s.gates2, s.scores2, s.ffn_input, param("controller.scorer").value,
+        param("controller.slopes").value, param("controller.layer_logits").value,
+        static_cast<int>(layer), static_cast<int>(rows), static_cast<int>(hidden));
+
+    float* next = alloc(rows * hidden);
+    residual_mix_single_forward_kernel<<<blocks_for(rows * hidden), kThreads>>>(
+        next, s.updated, s.ffn_out, s.gates2, static_cast<int>(rows),
+        static_cast<int>(hidden), 2);
+    return next;
+}
+
+void Replica::forward(const std::vector<std::uint32_t>& flat_ids,
                                 const std::vector<std::int64_t>& flat_targets,
                                 std::int64_t ignore, const std::vector<int>& host_lengths) {
     start_marks();
@@ -1716,159 +1959,37 @@ void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
         static_cast<int>(hidden));
     mark(section.engram_and_embedding);
 
+    if (plan.policy != ActivationPolicy::Keep) {
+        const auto count = rows * hidden;
+        for (auto& cp : checkpoints)
+            cp = alloc(cfg.checkpoint_storage == Storage::Float32 ? count : (count + 1) / 2);
+        layer_base = arena_used;
+        alloc(plan.scratch / sizeof(float));
+    }
+    const auto after_scratch = arena_used;
+    prefetch(0);
     for (std::size_t layer = 0; layer < layers; ++layer) {
-        Saved& s = saved[layer];
-        const std::string prefix = "layers." + std::to_string(layer) + ".";
-        s.hidden = dh;
-        s.normed = alloc(rows * hidden);
-        s.rstd1 = alloc(rows);
-        rmsnorm_forward_kernel<<<static_cast<int>(rows), kThreads>>>(
-            s.normed, s.rstd1, dh, param(prefix + "norm1").value,
-            static_cast<int>(rows), static_cast<int>(hidden), mc.rms_epsilon);
-        s.gates = alloc(rows * 3);
-        s.scores = alloc(rows);
-        controller_forward_kernel<<<blocks_for(rows), kThreads>>>(
-            s.gates, s.scores, s.normed, param("controller.scorer").value,
-            param("controller.slopes").value, param("controller.layer_logits").value,
-            static_cast<int>(layer), static_cast<int>(rows), static_cast<int>(hidden));
-
-        if (mc.layer_pattern[layer] == model::LayerType::DeltaNet) {
-            const std::size_t dwidth = delta_heads * head_dim;
-            s.qp = alloc(rows * dwidth);
-            s.kp = alloc(rows * dwidth);
-            s.vp = alloc(rows * dwidth);
-            s.zp = alloc(rows * dwidth);
-            s.betap = alloc(rows * delta_heads);
-            s.decayp = alloc(rows * delta_heads);
-            gemm_nn(s.normed, param(prefix + "deltanet.q").value, s.qp,
-                    static_cast<int>(rows), static_cast<int>(dwidth),
-                    static_cast<int>(hidden));
-            gemm_nn(s.normed, param(prefix + "deltanet.k").value, s.kp,
-                    static_cast<int>(rows), static_cast<int>(dwidth),
-                    static_cast<int>(hidden));
-            gemm_nn(s.normed, param(prefix + "deltanet.v").value, s.vp,
-                    static_cast<int>(rows), static_cast<int>(dwidth),
-                    static_cast<int>(hidden));
-            gemm_nn(s.normed, param(prefix + "deltanet.z").value, s.zp,
-                    static_cast<int>(rows), static_cast<int>(dwidth),
-                    static_cast<int>(hidden));
-            gemm_nn(s.normed, param(prefix + "deltanet.beta").value, s.betap,
-                    static_cast<int>(rows), static_cast<int>(delta_heads),
-                    static_cast<int>(hidden));
-            gemm_nn(s.normed, param(prefix + "deltanet.decay").value, s.decayp,
-                    static_cast<int>(rows), static_cast<int>(delta_heads),
-                    static_cast<int>(hidden));
-
-            s.cq = alloc(rows * dwidth);
-            s.ck = alloc(rows * dwidth);
-            s.cv = alloc(rows * dwidth);
-            conv_forward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
-                s.cq, s.qp, param(prefix + "deltanet.q_conv").value,
-                static_cast<int>(batch), static_cast<int>(sequence),
-                static_cast<int>(dwidth), static_cast<int>(mc.delta_kernel_size), lengths);
-            conv_forward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
-                s.ck, s.kp, param(prefix + "deltanet.k_conv").value,
-                static_cast<int>(batch), static_cast<int>(sequence),
-                static_cast<int>(dwidth), static_cast<int>(mc.delta_kernel_size), lengths);
-            conv_forward_kernel<<<blocks_for(rows * dwidth), kThreads>>>(
-                s.cv, s.vp, param(prefix + "deltanet.v_conv").value,
-                static_cast<int>(batch), static_cast<int>(sequence),
-                static_cast<int>(dwidth), static_cast<int>(mc.delta_kernel_size), lengths);
-
-            const std::size_t state_size = head_dim * head_dim;
-            const std::size_t history_floats = batch * delta_heads * sequence * state_size;
-            s.history = alloc(history_floats);
-            s.mixed_input = alloc0(rows * dwidth);
-            const int shared_bytes =
-                static_cast<int>((state_size + 2 * head_dim) * sizeof(float));
-            deltanet_forward_kernel<<<static_cast<int>(batch * delta_heads),
-                                      static_cast<int>(head_dim), shared_bytes>>>(
-                s.mixed_input, s.history, s.cq, s.ck, s.cv, s.zp, s.betap, s.decayp,
-                static_cast<int>(batch), static_cast<int>(sequence),
-                static_cast<int>(delta_heads), static_cast<int>(head_dim),
-                lengths, true);
-            s.mixed = alloc(rows * hidden);
-            gemm_nn(s.mixed_input, param(prefix + "deltanet.o").value, s.mixed,
-                    static_cast<int>(rows), static_cast<int>(hidden),
-                    static_cast<int>(dwidth));
+        activate(layer, false);
+        if (plan.policy == ActivationPolicy::Keep) {
+            dh = layer_forward(layer, dh, true);
         } else {
-            const std::size_t qwidth = heads * head_dim;
-            const std::size_t kwidth = kv_heads * head_dim;
-            s.qp = alloc(rows * qwidth);
-            s.kp = alloc(rows * kwidth);
-            s.vp = alloc(rows * kwidth);
-            gemm_nn(s.normed, param(prefix + "attention.q").value, s.qp,
-                    static_cast<int>(rows), static_cast<int>(qwidth),
-                    static_cast<int>(hidden));
-            gemm_nn(s.normed, param(prefix + "attention.k").value, s.kp,
-                    static_cast<int>(rows), static_cast<int>(kwidth),
-                    static_cast<int>(hidden));
-            gemm_nn(s.normed, param(prefix + "attention.v").value, s.vp,
-                    static_cast<int>(rows), static_cast<int>(kwidth),
-                    static_cast<int>(hidden));
-            s.rq = alloc(rows * qwidth);
-            s.rk = alloc(rows * kwidth);
-            rope_forward_kernel<<<blocks_for(rows * qwidth / 2), kThreads>>>(
-                s.rq, s.qp, static_cast<int>(rows), static_cast<int>(sequence),
-                static_cast<int>(heads), static_cast<int>(head_dim), mc.rope_theta);
-            rope_forward_kernel<<<blocks_for(rows * kwidth / 2), kThreads>>>(
-                s.rk, s.kp, static_cast<int>(rows), static_cast<int>(sequence),
-                static_cast<int>(kv_heads), static_cast<int>(head_dim), mc.rope_theta);
-            s.probabilities = alloc(rows * heads * attn_capacity);
-            s.mixed_input = alloc0(rows * qwidth);
-            attention_forward_kernel<<<blocks_for(rows * heads), kThreads>>>(
-                s.mixed_input, s.probabilities, attn_positions, attn_scratch, s.rq, s.rk,
-                s.vp, static_cast<int>(batch), static_cast<int>(sequence),
-                static_cast<int>(heads), static_cast<int>(kv_heads),
-                static_cast<int>(head_dim), static_cast<int>(mc.local_attention_window),
-                historical_blocks, historical_count,
-                static_cast<int>(mc.historical_block_size),
-                static_cast<int>(attn_capacity), lengths);
-            s.mixed = alloc(rows * hidden);
-            gemm_nn(s.mixed_input, param(prefix + "attention.o").value, s.mixed,
-                    static_cast<int>(rows), static_cast<int>(hidden),
-                    static_cast<int>(qwidth));
+            checkpoint(layer, dh, true);
+            arena_used = layer_base;
+            auto next = layer_forward(layer, dh, plan.policy == ActivationPolicy::Host);
+            if (plan.policy == ActivationPolicy::Host) {
+                const auto bytes = arena_used - layer_base;
+                if (bytes != plan.layer_bytes[layer]) throw std::logic_error("layer layout mismatch");
+                download(host_saved[layer], arena + layer_base, bytes);
+                section.transferred_bytes += bytes;
+                saved[layer].hidden = checkpoints[layer];
+            }
+            check(cudaMemcpyAsync(dh, next, rows * hidden * sizeof(float),
+                                  cudaMemcpyDeviceToDevice), "advance hidden state");
+            arena_used = after_scratch;
         }
-
-        s.updated = alloc(rows * hidden);
-        residual_mix_forward_kernel<<<blocks_for(rows * hidden), kThreads>>>(
-            s.updated, dh, memory, s.mixed, s.gates, static_cast<int>(rows),
-            static_cast<int>(hidden), 0, 1);
-        s.ffn_input = alloc(rows * hidden);
-        s.rstd2 = alloc(rows);
-        rmsnorm_forward_kernel<<<static_cast<int>(rows), kThreads>>>(
-            s.ffn_input, s.rstd2, s.updated, param(prefix + "norm2").value,
-            static_cast<int>(rows), static_cast<int>(hidden), mc.rms_epsilon);
-        s.fgate = alloc(rows * ffn);
-        s.fup = alloc(rows * ffn);
-        gemm_nn(s.ffn_input, param(prefix + "ffn.gate").value, s.fgate,
-                static_cast<int>(rows), static_cast<int>(ffn), static_cast<int>(hidden));
-        gemm_nn(s.ffn_input, param(prefix + "ffn.up").value, s.fup,
-                static_cast<int>(rows), static_cast<int>(ffn), static_cast<int>(hidden));
-        s.activated = alloc(rows * ffn);
-        s.product = alloc(rows * ffn);
-        silu_forward_kernel<<<blocks_for(rows * ffn), kThreads>>>(
-            s.activated, s.fgate, rows * ffn);
-        multiply_forward_kernel<<<blocks_for(rows * ffn), kThreads>>>(
-            s.product, s.activated, s.fup, rows * ffn);
-        s.ffn_out = alloc(rows * hidden);
-        gemm_nn(s.product, param(prefix + "ffn.down").value, s.ffn_out,
-                static_cast<int>(rows), static_cast<int>(hidden), static_cast<int>(ffn));
-        s.gates2 = alloc(rows * 3);
-        s.scores2 = alloc(rows);
-        controller_forward_kernel<<<blocks_for(rows), kThreads>>>(
-            s.gates2, s.scores2, s.ffn_input, param("controller.scorer").value,
-            param("controller.slopes").value, param("controller.layer_logits").value,
-            static_cast<int>(layer), static_cast<int>(rows), static_cast<int>(hidden));
-
-        float* next = alloc(rows * hidden);
-        residual_mix_single_forward_kernel<<<blocks_for(rows * hidden), kThreads>>>(
-            next, s.updated, s.ffn_out, s.gates2, static_cast<int>(rows),
-            static_cast<int>(hidden), 2);
-        dh = next;
+        finish(layer);
         mark(mc.layer_pattern[layer] == model::LayerType::DeltaNet
-                 ? section.deltanet_forward
-                 : section.attention_forward);
+                 ? section.deltanet_forward : section.attention_forward);
     }
     hidden_last = dh;
 
@@ -1881,15 +2002,7 @@ void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
     gemm_nt(final_hidden, param("token_embedding").value, logits, static_cast<int>(rows),
             static_cast<int>(vocab), static_cast<int>(hidden));
 
-    std::size_t valid_rows = 0;
-    for (const auto target : flat_targets) {
-        if (target != ignore && target >= 0 && static_cast<std::size_t>(target) < vocab) {
-            ++valid_rows;
-        }
-    }
-    if (valid_rows == 0) throw std::invalid_argument("CUDA training batch has no valid targets");
-    d_logits = alloc(rows * vocab);
-    const float inv_count = 1.0F / static_cast<float>(valid_rows);
+    d_logits = logits;
     xent_forward_kernel<<<static_cast<int>(rows), kThreads>>>(
         loss, d_logits, logits, targets, static_cast<int>(rows), static_cast<int>(vocab),
         static_cast<long long>(ignore), inv_count);
@@ -1900,7 +2013,7 @@ void CudaTrainer::Impl::forward(const std::vector<std::uint32_t>& flat_ids,
     ensure_backward_buffers();
 }
 
-void CudaTrainer::Impl::backward() {
+void Replica::backward() {
     ensure_backward_buffers();
     start_marks();
     // Tail: logits = final_norm * E^T, loss = xent(logits).
@@ -1920,9 +2033,24 @@ void CudaTrainer::Impl::backward() {
     float* d_memory = d_tail_memory;
     zero(d_memory, rows * hidden);
 
+    prefetch(layers - 1);
+    const auto spare = work.front().d_next;
     for (std::size_t layer_index = layers; layer_index-- > 0;) {
+        activate(layer_index, true);
+        if (plan.policy == ActivationPolicy::Recompute) {
+            // The final norm has already consumed hidden_last.
+            checkpoint(layer_index, hidden_last, false);
+            arena_used = layer_base;
+            layer_forward(layer_index, hidden_last, true);
+            if (arena_used - layer_base > plan.scratch) throw std::logic_error("replay overflow");
+        } else if (plan.policy == ActivationPolicy::Host) {
+            const auto bytes = plan.layer_bytes[layer_index];
+            upload(host_saved[layer_index], arena + layer_base, bytes);
+            section.transferred_bytes += bytes;
+        }
         Saved& s = saved[layer_index];
         Backward& g = work[layer_index];
+        g.d_next = dh == d_tail_hidden ? spare : d_tail_hidden;
         const std::string prefix = "layers." + std::to_string(layer_index) + ".";
         const bool deltanet = mc.layer_pattern[layer_index] == model::LayerType::DeltaNet;
 
@@ -1994,7 +2122,7 @@ void CudaTrainer::Impl::backward() {
                     static_cast<int>(dwidth), static_cast<int>(hidden),
                     static_cast<int>(rows), 1.0F);
             const int shared_bytes =
-                static_cast<int>((3 * head_dim * (head_dim + 1) + 9 * head_dim) *
+                static_cast<int>((2 * head_dim * (head_dim + 1) + 9 * head_dim) *
                                  sizeof(float));
             deltanet_backward_kernel<<<static_cast<int>(batch * delta_heads),
                                        static_cast<int>(head_dim), shared_bytes>>>(
@@ -2096,11 +2224,13 @@ void CudaTrainer::Impl::backward() {
             g.d_next, param(prefix + "norm1").grad, g.d_normed, s.hidden,
             param(prefix + "norm1").value, s.rstd1, static_cast<int>(rows),
             static_cast<int>(hidden));
-        std::swap(dh, g.d_next);
+        dh = g.d_next;
+        finish(layer_index);
         check(cudaGetLastError(), "backward launch");
         mark(deltanet ? section.deltanet_backward : section.attention_backward);
     }
 
+    work.front().d_next = spare;
     // memory = features * projection.
     float* d_features = this->d_features;
     zero(d_features, rows * factor);
@@ -2118,10 +2248,11 @@ void CudaTrainer::Impl::backward() {
     mark(section.embedding_backward);
 }
 
-double CudaTrainer::Impl::gradient_norm(bool* finite) {
+double Replica::gradient_norm(bool* finite) {
     check(cudaMemset(norm_sum, 0, sizeof(double)), "clear norm");
     check(cudaMemset(nonfinite, 0, sizeof(int)), "clear flag");
     for (const auto& entry : params) {
+        if (!entry.owned) continue;
         grad_stats_kernel<<<blocks_for(entry.count), kThreads>>>(entry.grad, entry.count,
                                                                  norm_sum, nonfinite);
     }
@@ -2135,118 +2266,336 @@ double CudaTrainer::Impl::gradient_norm(bool* finite) {
     return usable ? std::sqrt(sum) : std::numeric_limits<double>::quiet_NaN();
 }
 
-void CudaTrainer::Impl::update(float learning_rate, double bias1, double bias2) {
+void Replica::update(float learning_rate, double bias1, double bias2) {
     const float inverse_bias1 = static_cast<float>(1.0 / bias1);
     const float inverse_bias2 = static_cast<float>(1.0 / bias2);
-    for (auto& entry : params) {
-        adamw_kernel<<<blocks_for(entry.count), kThreads>>>(
-            entry.value, entry.first, entry.second, entry.grad, entry.count, learning_rate,
-            cfg.beta1, cfg.beta2, cfg.epsilon, cfg.weight_decay, inverse_bias1,
-            inverse_bias2);
+    // The activation arena is dead now. Use its first three chunks to
+    // stream any weights and moments placed in system RAM.
+    auto scratch = reinterpret_cast<float*>(arena);
+    for (auto& p : params) {
+        if (!p.owned) continue;
+        const auto stride = (p.host_weight || cfg.offload_optimizer) ? chunk : p.count;
+        for (std::size_t offset = 0; offset < p.count; offset += stride) {
+            const auto n = std::min(p.count - offset, stride);
+            const auto bytes = n * sizeof(float);
+            auto weight = p.host_weight ? scratch : p.value + offset;
+            auto first = cfg.offload_optimizer ? scratch + chunk : p.first + offset;
+            auto second = cfg.offload_optimizer ? scratch + 2 * chunk : p.second + offset;
+            if (p.host_weight) upload(p.host_weight + offset, weight, bytes);
+            if (cfg.offload_optimizer) {
+                for (int j = 0; j < 2; ++j) {
+                    auto buffer = moment_stage + j * chunk;
+                    p.moments[j].read(offset, n, buffer);
+                    upload(buffer, j ? second : first, bytes);
+                }
+            }
+            adamw_kernel<<<blocks_for(n), kThreads>>>(
+                weight, first, second, p.grad + offset, n, learning_rate,
+                cfg.beta1, cfg.beta2, cfg.epsilon, cfg.weight_decay, inverse_bias1, inverse_bias2);
+            if (p.host_weight) {
+                download(p.host_weight + offset, weight, bytes);
+                section.transferred_bytes += 2 * bytes;
+            }
+            if (cfg.offload_optimizer) {
+                for (int j = 0; j < 2; ++j) {
+                    auto buffer = moment_stage + j * chunk;
+                    download(buffer, j ? second : first, bytes);
+                    p.moments[j].write(offset, n, buffer);
+                }
+                section.transferred_bytes += 4 * bytes;
+            }
+        }
     }
     check(cudaGetLastError(), "adamw launch");
-    check(cudaDeviceSynchronize(), "adamw");
 }
 
-void CudaTrainer::Impl::clear_gradients() {
+void Replica::clear_gradients() {
     for (auto& entry : params) zero(entry.grad, entry.count);
 }
 
-CudaStepStats CudaTrainer::Impl::run_step(const std::vector<std::uint32_t>& flat_ids,
-                                          const std::vector<std::int64_t>& flat_targets,
-                                          std::int64_t ignore, bool apply_update,
-                                          const std::vector<int>& host_lengths) {
-    if (flat_ids.size() != rows || flat_targets.size() != rows) {
-        throw std::invalid_argument("CUDA training step expects batch * sequence ids and targets");
-    }
-    if (!host_lengths.empty()) {
-        if (host_lengths.size() != batch) {
-            throw std::invalid_argument("CUDA training lengths must have one entry per batch row");
+} // namespace
+
+struct CudaTrainer::Impl {
+    CudaTrainConfig cfg;
+    std::uint64_t step = 0;
+    std::unique_ptr<Plan> plan;
+    std::vector<std::unique_ptr<Replica>> replicas;
+
+    explicit Impl(CudaTrainConfig config) : cfg(std::move(config)) {
+        cfg.model.validate();
+        if (cfg.devices.empty() || !cfg.batch ||
+            std::set<int>(cfg.devices.begin(), cfg.devices.end()).size() != cfg.devices.size())
+            throw std::invalid_argument("select distinct GPUs and a positive global batch");
+        if (!cfg.sequence || cfg.sequence > cfg.model.target_context_length ||
+            cfg.batch > std::numeric_limits<int>::max() / cfg.sequence)
+            throw std::invalid_argument("invalid batch or sequence beyond target context");
+        if (cfg.model.head_dim > 64 || cfg.model.delta_heads * cfg.model.head_dim != cfg.model.hidden_size ||
+            cfg.model.attention_heads * cfg.model.head_dim != cfg.model.hidden_size)
+            throw std::invalid_argument("unsupported CUDA head geometry");
+        if (!(cfg.clip_grad_norm > 0) || !std::isfinite(cfg.clip_grad_norm) ||
+            !(cfg.learning_rate >= 0) || !std::isfinite(cfg.learning_rate) ||
+            !(cfg.weight_decay >= 0) || !std::isfinite(cfg.weight_decay) ||
+            !(cfg.beta1 >= 0 && cfg.beta1 < 1 && cfg.beta2 >= 0 && cfg.beta2 < 1) ||
+            !(cfg.epsilon > 0) || !std::isfinite(cfg.epsilon))
+            throw std::invalid_argument("invalid CUDA optimizer configuration");
+        if (cfg.compress_moments) cfg.offload_optimizer = true;
+        if (cfg.checkpoint_storage != Storage::Float32 &&
+            cfg.activations != ActivationPolicy::Auto && cfg.activations != ActivationPolicy::Recompute)
+            throw std::invalid_argument("packed checkpoints require recompute or auto");
+        std::vector<std::size_t> limits;
+        for (int id : cfg.devices) {
+            DeviceScope guard(id);
+            std::size_t free = 0, total = 0;
+            check(cudaMemGetInfo(&free, &total), "query device memory");
+            auto usable = free > 256 * MiB ? free - 256 * MiB : 0;
+            limits.push_back(cfg.device_budget ? std::min(cfg.device_budget, usable) : usable);
         }
-        for (const int length : host_lengths) {
-            if (length < 0 || static_cast<std::size_t>(length) > sequence) {
-                throw std::invalid_argument(
-                    "CUDA training row length must be between 0 and sequence");
+        TrainableChimera host(cfg.model, cfg.seed, 8ull << 30);
+        // Try the requested placement first. Extra CPU traffic is a fallback
+        // only when even the smallest local batch cannot fit.
+        for (int mode : {0, 1, 2, 3}) {
+            if (mode && !cfg.auto_offload) break;
+            auto candidate = cfg;
+            candidate.offload_optimizer |= (mode & 1) != 0;
+            candidate.offload_weights |= (mode & 2) != 0;
+            try {
+                plan = std::make_unique<Plan>(candidate, host, limits);
+                cfg = std::move(candidate);
+                break;
+            } catch (const BudgetExceeded&) {
+                if (!cfg.auto_offload || mode == 3) throw;
             }
         }
+        DeviceScope guard(cfg.devices.front());
+        for (std::size_t r = 0; r < cfg.devices.size(); ++r)
+            replicas.push_back(std::make_unique<Replica>(cfg, r, *plan, host));
+        for (auto& dst : replicas)
+            for (auto& src : replicas) dst->team.push_back(src.get());
+        sync();
     }
-    std::vector<int> lengths_arg;
-    if (host_lengths.empty()) {
-        lengths_arg.assign(batch, static_cast<int>(sequence));
-    } else {
-        lengths_arg = host_lengths;
-    }
-    for (const auto id : flat_ids) {
-        if (id >= vocab) throw std::out_of_range("input token id exceeds the vocabulary");
-    }
-    for (const auto target : flat_targets) {
-        if (target != ignore && (target < 0 || static_cast<std::size_t>(target) >= vocab)) {
-            throw std::out_of_range("target token id exceeds the vocabulary");
+
+    Replica& owner(std::size_t i) const { return *replicas[plan->tensors[i].owner]; }
+
+    void sync() {
+        for (auto& r : replicas) {
+            r->device.select();
+            check(cudaDeviceSynchronize(), "replica barrier");
         }
     }
 
-    CudaStepStats stats;
-    section = CudaProfile{};
-    start_marks();
-    clear_gradients();
-    mark(section.clear_gradients);
+    // Reduce each gradient once, to the only device that updates that tensor.
+    // cudaMemcpyPeer also supports driver staging when direct P2P is unavailable.
+    void reduce() {
+        if (replicas.size() == 1) return;
+        for (std::size_t i = 0; i < plan->tensors.size(); ++i) {
+            auto& dst = owner(i);
+            dst.device.select();
+            auto& p = dst.params[i];
+            auto scratch = reinterpret_cast<float*>(dst.arena);
+            for (auto& src : replicas) {
+                if (&dst == src.get()) continue;
+                for (std::size_t offset = 0; offset < p.count; offset += chunk) {
+                    auto n = std::min(chunk, p.count - offset);
+                    check(cudaMemcpyPeer(scratch, dst.device.id, src->params[i].grad + offset,
+                                         src->device.id, n * sizeof(float)), "reduce gradients");
+                    sum_chunk<<<blocks_for(n), kThreads>>>(p.grad + offset, scratch, n);
+                    dst.section.transferred_bytes += n * sizeof(float);
+                }
+            }
+        }
+        sync();
+    }
 
-    const auto started = std::chrono::steady_clock::now();
-    forward(flat_ids, flat_targets, ignore, lengths_arg);
-    check(cudaDeviceSynchronize(), "forward");
-    const auto after_forward = std::chrono::steady_clock::now();
-    backward();
-    check(cudaDeviceSynchronize(), "backward");
-    const auto after_backward = std::chrono::steady_clock::now();
+    void broadcast() {
+        if (replicas.size() == 1) return;
+        for (std::size_t i = 0; i < plan->tensors.size(); ++i) {
+            if (plan->tensors[i].layer != cfg.model.layer_pattern.size()) continue;
+            auto& src = owner(i);
+            auto& p = src.params[i];
+            for (auto& dst : replicas) {
+                if (dst.get() == &src) continue;
+                dst->device.select();
+                check(cudaMemcpyPeer(dst->params[i].value, dst->device.id, p.value,
+                                     src.device.id, p.count * sizeof(float)), "publish weights");
+                dst->section.transferred_bytes += p.count * sizeof(float);
+            }
+        }
+        sync();
+    }
 
-    stats.forward_seconds =
-        std::chrono::duration<double>(after_forward - started).count();
-    stats.backward_seconds =
-        std::chrono::duration<double>(after_backward - after_forward).count();
-
-    float host_loss = 0.0F;
-    download(&host_loss, loss, sizeof(float));
-    stats.loss = host_loss;
-
-    bool finite = false;
-    stats.gradient_norm = gradient_norm(&finite);
-    mark(section.gradient_norm);
-    if (!finite || !std::isfinite(host_loss)) {
-        stats.skipped_nonfinite = true;
-        clear_gradients();
-        stats.profile = section;
+    CudaStepStats run_step(const std::vector<std::uint32_t>& ids,
+                           const std::vector<std::int64_t>& targets, std::int64_t ignore,
+                           bool apply, const std::vector<int>& lengths) {
+        DeviceScope guard(cfg.devices.front());
+        const auto seq = cfg.sequence;
+        if (ids.size() != cfg.batch * seq || targets.size() != ids.size() ||
+            (!lengths.empty() && lengths.size() != cfg.batch))
+            throw std::invalid_argument("expected one global batch of ids, targets and row lengths");
+        std::vector<int> valid_lengths = lengths;
+        if (lengths.empty()) valid_lengths.assign(cfg.batch, static_cast<int>(seq));
+        std::size_t valid = 0;
+        for (std::size_t row = 0; row < cfg.batch; ++row) {
+            auto len = static_cast<std::size_t>(valid_lengths[row]);
+            if (len > seq) throw std::invalid_argument("invalid row length");
+            for (std::size_t j = 0; j < len; ++j) {
+                auto i = row * seq + j;
+                if (ids[i] >= cfg.model.vocab_size) throw std::out_of_range("invalid token");
+                if (targets[i] == ignore) continue;
+                if (targets[i] < 0 || static_cast<std::size_t>(targets[i]) >= cfg.model.vocab_size)
+                    throw std::out_of_range("invalid target");
+                ++valid;
+            }
+        }
+        if (!valid) throw std::invalid_argument("batch has no valid targets");
+        using Clock = std::chrono::steady_clock;
+        auto start = Clock::now();
+        auto elapsed = [&]() {
+            auto now = Clock::now();
+            double dt = std::chrono::duration<double>(now - start).count();
+            start = now;
+            return dt;
+        };
+        CudaStepStats stats;
+        for (auto& r : replicas) {
+            r->device.select();
+            r->section = {};
+            r->start_marks();
+            r->clear_gradients();
+            r->mark(r->section.clear_gradients);
+            r->inv_count = 1.f / static_cast<float>(valid);
+        }
+        const auto micro = plan->micro;
+        const auto stride = micro * replicas.size();
+        std::vector<std::uint32_t> x(micro * seq);
+        std::vector<std::int64_t> y(micro * seq);
+        std::vector<int> lens(micro);
+        for (std::size_t base = 0; base < cfg.batch; base += stride) {
+            // Ranks without rows still own shards and take part in the update.
+            const auto count = std::min(stride, cfg.batch - base);
+            const auto active = std::min(count, replicas.size());
+            for (std::size_t rank = 0; rank < active; ++rank) {
+                auto& r = *replicas[rank];
+                r.device.select();
+                std::fill(x.begin(), x.end(), 0);
+                std::fill(y.begin(), y.end(), ignore);
+                std::fill(lens.begin(), lens.end(), 0);
+                for (std::size_t j = rank; j < count; j += active) {
+                    const auto row = base + j, local = j / active;
+                    lens[local] = valid_lengths[row];
+                    std::copy_n(ids.data() + row * seq, lens[local], x.data() + local * seq);
+                    std::copy_n(targets.data() + row * seq, lens[local], y.data() + local * seq);
+                }
+                r.forward(x, y, ignore, lens);
+            }
+            sync();
+            stats.forward_seconds += elapsed();
+            for (std::size_t i = 0; i < active; ++i) {
+                replicas[i]->device.select();
+                replicas[i]->backward();
+            }
+            sync();
+            for (std::size_t i = 0; i < active; ++i) {
+                auto& r = *replicas[i];
+                r.device.select();
+                float loss;
+                r.download(&loss, r.loss, sizeof(float));
+                stats.loss += loss;
+            }
+            stats.backward_seconds += elapsed();
+        }
+        reduce();
+        const auto reduction = elapsed();
+        stats.backward_seconds += reduction;
+        bool finite = std::isfinite(stats.loss);
+        for (auto& r : replicas) {
+            r->device.select();
+            bool usable = false;
+            stats.gradient_norm = std::hypot(stats.gradient_norm, r->gradient_norm(&usable));
+            finite &= usable;
+        }
+        const auto norm_time = elapsed();
+        stats.backward_seconds += norm_time;
+        if (finite && apply) {
+            const auto scale = stats.gradient_norm > cfg.clip_grad_norm ?
+                static_cast<float>(cfg.clip_grad_norm / stats.gradient_norm) : 1.f;
+            const auto b1 = 1.0 - std::pow(double(cfg.beta1), double(step + 1));
+            const auto b2 = 1.0 - std::pow(double(cfg.beta2), double(step + 1));
+            for (auto& r : replicas) {
+                r->device.select();
+                if (scale != 1.f) for (auto& p : r->params) if (p.owned)
+                    scale_kernel<<<blocks_for(p.count), kThreads>>>(p.grad, p.count, scale);
+                r->update(cfg.learning_rate, b1, b2);
+            }
+            sync();
+            broadcast();
+            ++step;
+            stats.updated = true;
+            stats.update_seconds = elapsed();
+        }
+        stats.skipped_nonfinite = !finite;
+        if (!finite) for (auto& r : replicas) {
+            r->device.select();
+            r->clear_gradients();
+        }
+        stats.profile = replicas.front()->section;
+        stats.profile.transferred_bytes = 0;
+        for (auto& r : replicas) stats.profile.transferred_bytes += r->section.transferred_bytes;
+        stats.profile.reduction = reduction;
+        stats.profile.gradient_norm = norm_time;
+        stats.profile.optimizer = stats.update_seconds;
         return stats;
     }
 
-    if (apply_update) {
-        const auto before_update = std::chrono::steady_clock::now();
-        const double scale =
-            stats.gradient_norm > cfg.clip_grad_norm && stats.gradient_norm > 0.0
-                ? cfg.clip_grad_norm / stats.gradient_norm
-                : 1.0;
-        const std::uint64_t next = step + 1;
-        const double bias1 = 1.0 - std::pow(static_cast<double>(cfg.beta1),
-                                            static_cast<double>(next));
-        const double bias2 = 1.0 - std::pow(static_cast<double>(cfg.beta2),
-                                            static_cast<double>(next));
-        if (scale != 1.0) {
-            for (auto& entry : params) {
-                scale_kernel<<<blocks_for(entry.count), kThreads>>>(entry.grad, entry.count,
-                                                                    static_cast<float>(scale));
-            }
-        }
-        update(cfg.learning_rate, bias1, bias2);
-        mark(section.optimizer);
-        step = next;
-        stats.updated = true;
-        stats.update_seconds =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - before_update)
-                .count();
-        clear_gradients();
+    void load_parameter(std::size_t i, const checkpoint::TensorRecord& record) {
+        auto& r = owner(i);
+        r.device.select();
+        auto& p = r.params[i];
+        if (p.name != record.name || record.tensor.shape() != p.shape)
+            throw std::invalid_argument("expected " + p.name + " " + shape_string(p.shape) +
+                                        ", got " + record.name + " " + shape_string(record.tensor.shape()));
+        auto src = record.tensor.data().data();
+        if (p.host_weight) std::memcpy(p.host_weight, src, p.count * sizeof(float));
+        else r.upload(src, p.value, p.count * sizeof(float));
     }
-    stats.profile = section;
-    return stats;
-}
+
+    void load_moment(std::size_t i, bool second, const std::vector<float>& values) {
+        auto& r = owner(i);
+        r.device.select();
+        auto& p = r.params[i];
+        if (values.size() != p.count) throw std::invalid_argument("moment size mismatch");
+        if (cfg.offload_optimizer) p.moments[second].write(0, p.count, values.data());
+        else r.upload(values.data(), second ? p.second : p.first, p.count * sizeof(float));
+    }
+
+    checkpoint::TensorRecord parameter(std::size_t i) const {
+        auto& r = owner(i);
+        r.device.select();
+        const auto& p = r.params[i];
+        auto tensor = tensor::Tensor::zeros(p.shape);
+        auto dst = tensor.mutable_data().data();
+        if (p.host_weight) std::memcpy(dst, p.host_weight, p.count * sizeof(float));
+        else r.download(dst, p.value, p.count * sizeof(float));
+        return {p.name, std::move(tensor)};
+    }
+
+    std::vector<float> moment(std::size_t i, bool second) const {
+        auto& r = owner(i);
+        r.device.select();
+        auto& p = r.params[i];
+        std::vector<float> v(p.count);
+        if (cfg.offload_optimizer) p.moments[second].read(0, p.count, v.data());
+        else r.download(v.data(), second ? p.second : p.first, p.count * sizeof(float));
+        return v;
+    }
+
+    std::vector<std::vector<float>> moments(bool second) const {
+        DeviceScope guard(cfg.devices.front());
+        std::vector<std::vector<float>> result;
+        for (std::size_t i = 0; i < plan->tensors.size(); ++i)
+            result.push_back(moment(i, second));
+        return result;
+    }
+};
 
 bool CudaTrainer::available() noexcept {
     int count = 0;
@@ -2254,18 +2603,19 @@ bool CudaTrainer::available() noexcept {
     return count > 0;
 }
 
-std::string CudaTrainer::device_name() {
+std::string CudaTrainer::device_name(int device) {
     if (!available()) return "none";
     cudaDeviceProp properties{};
-    if (cudaGetDeviceProperties(&properties, 0) != cudaSuccess) return "unknown";
+    if (cudaGetDeviceProperties(&properties, device) != cudaSuccess) return "unknown";
     return std::string(properties.name) + " (sm_" + std::to_string(properties.major) +
            std::to_string(properties.minor) + ", " +
            std::to_string(properties.totalGlobalMem / (1024ull * 1024ull * 1024ull)) +
            " GiB, " + std::to_string(properties.multiProcessorCount) + " SMs)";
 }
 
-std::string CudaTrainer::memory_summary() {
+std::string CudaTrainer::memory_summary(int device) {
     if (!available()) return "none";
+    DeviceScope guard(device);
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return "unknown";
@@ -2276,87 +2626,92 @@ std::string CudaTrainer::memory_summary() {
 CudaTrainer::CudaTrainer(const CudaTrainConfig& config)
     : impl_(std::make_unique<Impl>(config)) {}
 
+CudaTrainer::CudaTrainer(const CudaTrainConfig& config, const std::string& path,
+                         checkpoint::Checkpoint& metadata) : CudaTrainer(config) {
+    DeviceScope guard(impl_->cfg.devices.front());
+    auto restored = checkpoint::load_streamed(path, {
+        impl_->plan->tensors.size(),
+        [this](std::size_t i, const checkpoint::TensorRecord& record) {
+            impl_->load_parameter(i, record);
+        },
+        [this](std::size_t i, bool second, const std::vector<float>& values) {
+            impl_->load_moment(i, second, values);
+        }
+    });
+    if (restored.model_json != config.model.to_json() || restored.step != restored.optimizer_step)
+        throw std::invalid_argument("checkpoint configuration or optimizer step mismatch");
+    impl_->sync();
+    impl_->broadcast();
+    impl_->step = restored.optimizer_step;
+    metadata = std::move(restored);
+}
+
 CudaTrainer::~CudaTrainer() = default;
 
 CudaTrainer::CudaTrainer(CudaTrainer&&) noexcept = default;
 
 CudaTrainer& CudaTrainer::operator=(CudaTrainer&&) noexcept = default;
 
-const model::ChimeraConfig& CudaTrainer::config() const noexcept { return impl_->mc; }
+const model::ChimeraConfig& CudaTrainer::config() const noexcept { return impl_->cfg.model; }
 
 std::uint64_t CudaTrainer::parameter_count() const noexcept {
-    return impl_->total_parameters;
+    return impl_->replicas.front()->total_parameters;
 }
 
 std::uint64_t CudaTrainer::optimizer_step() const noexcept { return impl_->step; }
 
 std::vector<std::string> CudaTrainer::parameter_names() const {
     std::vector<std::string> names;
-    names.reserve(impl_->params.size());
-    for (const auto& entry : impl_->params) names.push_back(entry.name);
+    for (const auto& entry : impl_->replicas.front()->params) names.push_back(entry.name);
     return names;
 }
 
 void CudaTrainer::load_parameters(const std::vector<checkpoint::TensorRecord>& records) {
+    DeviceScope guard(impl_->cfg.devices.front());
     for (const auto& record : records) {
-        auto& entry = impl_->param(record.name);
-        if (record.tensor.shape() != entry.shape) {
-            throw std::invalid_argument("checkpoint parameter " + record.name +
-                                        " has shape " + shape_string(record.tensor.shape()) +
-                                        ", expected " + shape_string(entry.shape));
-        }
-        impl_->upload(record.tensor.data().data(), entry.value, entry.count * sizeof(float));
+        impl_->load_parameter(impl_->replicas.front()->index.at(record.name), record);
     }
+    impl_->sync();
+    impl_->broadcast();
 }
 
 std::vector<checkpoint::TensorRecord> CudaTrainer::parameters() const {
+    DeviceScope guard(impl_->cfg.devices.front());
     std::vector<checkpoint::TensorRecord> records;
-    records.reserve(impl_->params.size());
-    for (const auto& entry : impl_->params) {
-        auto tensor = tensor::Tensor::zeros(entry.shape);
-        impl_->download(tensor.mutable_data().data(), entry.value,
-                        entry.count * sizeof(float));
-        records.push_back({entry.name, std::move(tensor)});
-    }
+    for (std::size_t i = 0; i < impl_->plan->tensors.size(); ++i)
+        records.push_back(impl_->parameter(i));
     return records;
 }
 
-std::vector<std::vector<float>> CudaTrainer::first_moments() const {
-    std::vector<std::vector<float>> moments;
-    moments.reserve(impl_->params.size());
-    for (const auto& entry : impl_->params) {
-        std::vector<float> values(entry.count);
-        impl_->download(values.data(), entry.first, entry.count * sizeof(float));
-        moments.push_back(std::move(values));
-    }
-    return moments;
+void CudaTrainer::save_checkpoint(const std::string& path,
+                                  const checkpoint::Checkpoint& metadata) const {
+    DeviceScope guard(impl_->cfg.devices.front());
+    if (metadata.optimizer_step != impl_->step || metadata.step != impl_->step ||
+        metadata.model_json != impl_->cfg.model.to_json())
+        throw std::invalid_argument("checkpoint metadata differs from trainer state");
+    checkpoint::save_streamed(path, metadata, {
+        impl_->plan->tensors.size(),
+        [this](std::size_t i) { return impl_->parameter(i); },
+        [this](std::size_t i, bool second) { return impl_->moment(i, second); }
+    });
 }
 
-std::vector<std::vector<float>> CudaTrainer::second_moments() const {
-    std::vector<std::vector<float>> moments;
-    moments.reserve(impl_->params.size());
-    for (const auto& entry : impl_->params) {
-        std::vector<float> values(entry.count);
-        impl_->download(values.data(), entry.second, entry.count * sizeof(float));
-        moments.push_back(std::move(values));
-    }
-    return moments;
-}
+std::vector<std::vector<float>> CudaTrainer::first_moments() const { return impl_->moments(0); }
+std::vector<std::vector<float>> CudaTrainer::second_moments() const { return impl_->moments(1); }
 
 void CudaTrainer::restore_optimizer(std::uint64_t optimizer_step,
                                     const std::vector<std::vector<float>>& first,
                                     const std::vector<std::vector<float>>& second) {
-    if (first.size() != impl_->params.size() || second.size() != impl_->params.size()) {
-        throw std::invalid_argument("optimizer state does not match the parameter count");
-    }
-    for (std::size_t i = 0; i < impl_->params.size(); ++i) {
-        auto& entry = impl_->params[i];
-        if (first[i].size() != entry.count || second[i].size() != entry.count) {
-            throw std::invalid_argument("optimizer moment for " + entry.name +
-                                        " has an unexpected size");
-        }
-        impl_->upload(first[i].data(), entry.first, entry.count * sizeof(float));
-        impl_->upload(second[i].data(), entry.second, entry.count * sizeof(float));
+    DeviceScope guard(impl_->cfg.devices.front());
+    const auto& params = impl_->replicas.front()->params;
+    if (first.size() != params.size() || second.size() != params.size())
+        throw std::invalid_argument("optimizer parameter count mismatch");
+    for (std::size_t i = 0; i < params.size(); ++i)
+        if (first[i].size() != params[i].count || second[i].size() != params[i].count)
+            throw std::invalid_argument("optimizer moment size mismatch for " + params[i].name);
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        impl_->load_moment(i, false, first[i]);
+        impl_->load_moment(i, true, second[i]);
     }
     impl_->step = optimizer_step;
 }
@@ -2374,15 +2729,61 @@ std::vector<std::vector<float>> CudaTrainer::gradients_for(
     const auto stats = impl_->run_step(ids, targets, ignore_index, false, lengths);
     if (loss != nullptr) *loss = stats.loss;
     std::vector<std::vector<float>> gradients;
-    gradients.reserve(impl_->params.size());
-    for (const auto& entry : impl_->params) {
-        std::vector<float> values(entry.count);
-        impl_->download(values.data(), entry.grad, entry.count * sizeof(float));
-        gradients.push_back(std::move(values));
+    if (stats.skipped_nonfinite) throw std::domain_error("nonfinite GPU gradients or loss");
+    DeviceScope guard(impl_->cfg.devices.front());
+    for (std::size_t i = 0; i < impl_->plan->tensors.size(); ++i) {
+        auto& r = impl_->owner(i);
+        r.device.select();
+        const auto& p = r.params[i];
+        r.download(gradients.emplace_back(p.count).data(), p.grad, p.count * sizeof(float));
     }
     return gradients;
 }
 
-void CudaTrainer::zero_gradients() { impl_->clear_gradients(); }
+void CudaTrainer::zero_gradients() {
+    DeviceScope guard(impl_->cfg.devices.front());
+    for (auto& r : impl_->replicas) {
+        r->device.select();
+        r->clear_gradients();
+    }
+}
+
+void CudaTrainer::set_learning_rate(float rate) {
+    if (!std::isfinite(rate) || rate < 0) throw std::invalid_argument("invalid learning rate");
+    impl_->cfg.learning_rate = rate;
+}
+
+std::string CudaTrainer::memory_report(bool detailed) const {
+    std::ostringstream out;
+    const auto& plan = *impl_->plan;
+    out << "  microbatch per GPU  " << plan.micro << ", activations "
+        << (plan.policy == ActivationPolicy::Keep ? "keep" :
+            plan.policy == ActivationPolicy::Host ? "host" : "recompute") << '\n';
+    out << "  transformer weights " << (impl_->cfg.offload_weights ? "RAM" : "GPU")
+        << ", AdamW " << (impl_->cfg.compress_moments ? "RAM int8" :
+                         impl_->cfg.offload_optimizer ? "RAM" : "GPU") << '\n';
+    for (auto& r : impl_->replicas) {
+        const auto& b = plan.budgets[r->rank];
+        out << "  GPU " << r->device.id << " MiB  total " << double(b.bytes()) / MiB
+            << "  weights " << double(b.weights) / MiB << "  gradients " << double(b.gradients) / MiB
+            << "  AdamW " << double(b.optimizer) / MiB << "  staging " << double(b.staging) / MiB
+            << "  attention+io " << double(b.io) / MiB << "  arena " << double(b.arena) / MiB
+            << "  peak arena used " << double(r->peak) / MiB << "  RAM offload "
+            << double(b.host) / MiB << '\n';
+    }
+    if (detailed) {
+        for (std::size_t i = 0; i < plan.layer_bytes.size(); ++i)
+            out << "  layer " << i << " full activation bytes " << plan.layer_bytes[i] << '\n';
+        for (std::size_t i = 0; i < plan.tensors.size(); ++i) {
+            auto& r = impl_->owner(i);
+            const auto& p = r.params[i];
+            out << "  " << p.name << " bytes " << p.count * sizeof(float)
+                << " owner GPU " << r.device.id << " weights "
+                << (p.host_weight ? "RAM" : plan.tensors[i].layer == plan.layer_bytes.size() ?
+                    "replicated" : "local") << '\n';
+        }
+    }
+    return out.str();
+}
 
 }  // namespace chimera::train

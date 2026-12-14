@@ -1,6 +1,7 @@
 #include "chimera/data/bpe.hpp"
 #include "chimera/data/synthetic.hpp"
 #include "chimera/data/text.hpp"
+#include "chimera/data/dataset.hpp"
 #include "chimera/train/schedule.hpp"
 #include "chimera/train/trainer.hpp"
 
@@ -24,6 +25,8 @@ struct Options {
     std::string model_path = "configs/chimera-1m.json";
     std::string checkpoint_path;
     std::string data_path;
+    std::vector<chimera::data::TokenDataset::Source> shards;
+    bool checkpoint_layers = false;
     std::string tokenizer_path;
     bool resume = false;
     bool save_checkpoint = false;
@@ -51,7 +54,7 @@ struct Options {
         "\n                     [--accum N] [--lr F] [--lr-schedule constant|linear|cosine]"
         "\n                     [--lr-min F] [--warmup N] [--weight-decay F] [--clip F]"
         "\n                     [--alphabet N] [--seed N] [--log-interval N]"
-        "\n                     [--data path] [--tokenizer path] [--checkpoint path]"
+        "\n                     [--data path | --shard path [--shard-weight F] ...] [--checkpoint-layers] [--tokenizer path] [--checkpoint path]"
         "\n                     [--checkpoint-every N] [--parameter-budget-mb N]"
         "\n                     [--dry-run] [--save] [--resume]");
 }
@@ -111,6 +114,12 @@ Options parse(int argc, char** argv) {
         else if (flag == "--clip") options.max_gradient_norm = parse_double(next(), "--clip");
         else if (flag == "--seed") options.seed = std::stoull(next());
         else if (flag == "--checkpoint") { options.checkpoint_path = next(); options.save_checkpoint = true; }
+        else if (flag == "--shard") options.shards.push_back({next(), 1.0});
+        else if (flag == "--shard-weight") {
+            if (options.shards.empty()) usage_error("specify --shard first");
+            options.shards.back().weight = parse_double(next(), "--shard-weight");
+        }
+        else if (flag == "--checkpoint-layers") options.checkpoint_layers = true;
         else if (flag == "--data") options.data_path = next();
         else if (flag == "--tokenizer") options.tokenizer_path = next();
         else if (flag == "--resume") options.resume = true;
@@ -120,6 +129,7 @@ Options parse(int argc, char** argv) {
     if (options.checkpoint_every != 0 && options.checkpoint_path.empty()) {
         usage_error("--checkpoint-every requires --checkpoint");
     }
+    if (!options.shards.empty() && !options.data_path.empty()) usage_error("choose --data or --shard");
     return options;
 }
 
@@ -198,6 +208,7 @@ int main(int argc, char** argv) {
         training.max_gradient_norm = options.max_gradient_norm;
         training.gradient_accumulation = options.accumulation;
         training.seed = options.seed;
+        training.checkpoint_layers = options.checkpoint_layers;
         chimera::train::Trainer trainer(model, training);
 
         std::cout << "Chimera training (CPU FP32, autograd)\n"
@@ -253,14 +264,14 @@ int main(int argc, char** argv) {
             trainer.set_tokenizer(tokenizer_blob);
             std::cout << "  tokenizer           : BPE, " << tokenizer->vocabulary_size()
                       << " tokens (" << tokenizer->merge_count() << " merges)\n";
-        } else {
+        } else if (options.shards.empty()) {
             if (config.vocab_size < chimera::data::ByteTokenizer::vocabulary_size) {
                 throw std::invalid_argument(
                     "byte-level training needs a model vocabulary of at least 256");
             }
             std::cout << "  tokenizer           : raw bytes (256 ids, no trained vocabulary)\n";
         }
-        if (tokenizer && options.data_path.empty()) {
+        if (tokenizer && options.data_path.empty() && options.shards.empty()) {
             throw std::invalid_argument("--tokenizer requires --data: synthetic data is not text");
         }
 
@@ -275,6 +286,12 @@ int main(int argc, char** argv) {
         corpus_config.alphabet = std::min(options.alphabet, config.vocab_size);
         corpus_config.seed = options.seed;
         const chimera::data::SyntheticCorpus corpus(corpus_config);
+        std::optional<chimera::data::TokenDataset> dataset;
+        if (!options.shards.empty()) {
+            dataset.emplace(chimera::data::TokenDataset::Config{
+                options.shards, options.sequence, options.batch, 0.0, true, options.seed});
+            if (dataset->vocabulary() > config.vocab_size) usage_error("shard vocabulary exceeds model");
+        }
         std::optional<chimera::data::TextCorpus> text_corpus;
         if (!options.data_path.empty()) {
             if (tokenizer) {
@@ -291,6 +308,12 @@ int main(int argc, char** argv) {
         chimera::data::BatchCursor cursor;
         cursor.example = static_cast<std::size_t>(trainer.microbatches()) * options.batch;
         const auto next_batch = [&]() {
+            if (dataset) {
+                std::uint64_t position = cursor.example;
+                auto batch = dataset->next_batch(position);
+                cursor.example = position;
+                return batch;
+            }
             if (text_corpus) {
                 return chimera::data::next_batch(*text_corpus, cursor, options.batch,
                                                  options.sequence);

@@ -10,6 +10,10 @@
 
 #include "chimera/checkpoint/checkpoint.hpp"
 #include "chimera/data/text.hpp"
+#include "chimera/data/dataset.hpp"
+#include "chimera/train/schedule.hpp"
+#include <charconv>
+#include <limits>
 #include "chimera/model/config.hpp"
 #include "chimera/train/cuda_trainer.hpp"
 #include "chimera/train/trainable_model.hpp"
@@ -44,7 +48,9 @@ struct Options {
     std::size_t steps = 50;
     std::size_t checkpoint_every = 0;
     std::size_t report_every = 0;
-    std::size_t arena_mb = 1024;
+    chimera::train::CudaTrainConfig gpu;
+    chimera::train::ScheduleConfig schedule;
+    std::vector<chimera::data::TokenDataset::Source> shards;
     float learning_rate = 3.0e-4F;
     float weight_decay = 0.0F;
     float clip = 1.0F;
@@ -53,6 +59,7 @@ struct Options {
     bool save = false;
     bool check = false;
     bool profile = false;
+    bool memory_detail = false;
 };
 
 bool process_alive(long pid) {
@@ -128,9 +135,24 @@ void usage() {
         << "usage: chimera_gpu_train --data path [options]\n"
         << "\n"
         << "  --model path          model configuration JSON (default configs/chimera-6m.json)\n"
-        << "  --data path           text corpus to train on (required)\n"
+        << "  --data path           text corpus, or use --shard\n"
         << "  --tokenizer path      BPE tokenizer blob; omit to train on raw bytes\n"
-        << "  --batch N             rows per step (default 2)\n"
+        << "  --shard path          memory-mapped CTOK input (repeatable)\n"
+        << "  --shard-weight F      sampling multiplier for the preceding shard\n"
+        << "  --devices 0,1         visible GPU indices (default 0)\n"
+        << "  --micro-batch N       maximum rows per GPU per pass (default automatic)\n"
+        << "  --vram-mb N           per-device allocation limit in MiB\n"
+        << "  --ram-mb N            total host offload limit in MiB\n"
+        << "  --activations POLICY  auto, keep, recompute, host\n"
+        << "  --checkpoint-dtype T  fp32, fp16, bf16 (recomputed layer inputs)\n"
+        << "  --auto-offload        try RAM placement if one row cannot fit\n"
+        << "  --offload-optimizer   keep AdamW moments in RAM\n"
+        << "  --offload-weights     prefetch transformer weights from pinned RAM\n"
+        << "  --moments-int8        blockwise compressed host moments (experimental)\n"
+        << "  --schedule TYPE       constant, cosine, linear\n"
+        << "  --warmup N            warmup updates\n"
+        << "  --min-lr F            final learning rate for decay\n"
+        << "  --batch N             global rows per optimizer step (default 2)\n"
         << "  --sequence N          tokens per row (default 32)\n"
         << "  --steps N             stop at this total optimizer step (default 50)\n"
         << "  --lr F                AdamW learning rate (default 3e-4)\n"
@@ -143,8 +165,9 @@ void usage() {
         << "  --resume              continue from --checkpoint\n"
         << "  --save                write --checkpoint at the end\n"
         << "  --check               diff one step against the CPU autograd tape and exit\n"
+        << "  --memory-detail      show tensor owners and per-layer activation bytes\n"
         << "  --profile             per-section device timings (synchronises each boundary)\n"
-        << "  --arena-mb N          device scratch for activations, MiB (default 1024)\n";
+        << "  --arena-mb N          scratch ceiling per GPU in MiB (automatic by default)\n";
 }
 
 std::string read_text_file(const std::string& path) {
@@ -157,7 +180,15 @@ std::string read_text_file(const std::string& path) {
 
 Options parse(int argc, char** argv) {
     Options options;
-    bool model_set = false;
+    using namespace chimera::train;
+    const auto number = [](const std::string& value) {
+        std::size_t n = 0;
+        auto end = value.data() + value.size();
+        auto parsed = std::from_chars(value.data(), end, n);
+        if (parsed.ec != std::errc{} || parsed.ptr != end)
+            throw std::invalid_argument("invalid integer " + value);
+        return n;
+    };
     const auto next = [&](int& index) -> std::string {
         if (index + 1 >= argc) throw std::invalid_argument("missing value after " + std::string(argv[index]));
         return argv[++index];
@@ -166,7 +197,6 @@ Options parse(int argc, char** argv) {
         const std::string flag = argv[i];
         if (flag == "--model") {
             options.model_path = next(i);
-            model_set = true;
         } else if (flag == "--data") {
             options.data_path = next(i);
         } else if (flag == "--tokenizer") {
@@ -174,17 +204,72 @@ Options parse(int argc, char** argv) {
         } else if (flag == "--checkpoint") {
             options.checkpoint_path = next(i);
         } else if (flag == "--batch") {
-            options.batch = std::stoull(next(i));
+            options.batch = number(next(i));
         } else if (flag == "--sequence") {
-            options.sequence = std::stoull(next(i));
+            options.sequence = number(next(i));
         } else if (flag == "--steps") {
-            options.steps = std::stoull(next(i));
+            options.steps = number(next(i));
         } else if (flag == "--checkpoint-every") {
-            options.checkpoint_every = std::stoull(next(i));
+            options.checkpoint_every = number(next(i));
         } else if (flag == "--report-every") {
-            options.report_every = std::stoull(next(i));
-        } else if (flag == "--arena-mb") {
-            options.arena_mb = std::stoull(next(i));
+            options.report_every = number(next(i));
+        } else if (flag == "--devices") {
+            auto list = next(i);
+            options.gpu.devices.clear();
+            for (std::size_t start = 0;;) {
+                auto comma = list.find(',', start);
+                auto id = number(list.substr(start, comma - start));
+                if (id > std::numeric_limits<int>::max()) throw std::invalid_argument("invalid GPU");
+                options.gpu.devices.push_back(static_cast<int>(id));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        } else if (flag == "--shard") {
+            options.shards.push_back({next(i), 1.0});
+        } else if (flag == "--shard-weight") {
+            if (options.shards.empty()) throw std::invalid_argument("specify --shard first");
+            options.shards.back().weight = std::stod(next(i));
+        } else if (flag == "--micro-batch") {
+            options.gpu.micro_batch = number(next(i));
+            if (!options.gpu.micro_batch) throw std::invalid_argument("microbatch must be positive");
+        } else if (flag == "--vram-mb" || flag == "--ram-mb" || flag == "--arena-mb") {
+            auto mb = number(next(i));
+            if (!mb || mb > (std::numeric_limits<std::size_t>::max() >> 20))
+                throw std::invalid_argument("invalid memory limit");
+            if (flag == "--vram-mb") options.gpu.device_budget = mb << 20;
+            if (flag == "--ram-mb") options.gpu.host_budget = mb << 20;
+            if (flag == "--arena-mb") options.gpu.arena_bytes = mb << 20;
+        } else if (flag == "--activations") {
+            const auto v = next(i);
+            if (v == "keep") options.gpu.activations = ActivationPolicy::Keep;
+            else if (v == "host") options.gpu.activations = ActivationPolicy::Host;
+            else if (v == "recompute") options.gpu.activations = ActivationPolicy::Recompute;
+            else if (v == "auto") options.gpu.activations = ActivationPolicy::Auto;
+            else throw std::invalid_argument("invalid activation policy");
+        } else if (flag == "--checkpoint-dtype") {
+            const auto v = next(i);
+            if (v == "fp16") options.gpu.checkpoint_storage = Storage::Float16;
+            else if (v == "bf16") options.gpu.checkpoint_storage = Storage::BFloat16;
+            else if (v == "fp32") options.gpu.checkpoint_storage = Storage::Float32;
+            else throw std::invalid_argument("invalid checkpoint storage");
+        } else if (flag == "--auto-offload") {
+            options.gpu.auto_offload = true;
+        } else if (flag == "--offload-optimizer") {
+            options.gpu.offload_optimizer = true;
+        } else if (flag == "--offload-weights") {
+            options.gpu.offload_weights = true;
+        } else if (flag == "--moments-int8") {
+            options.gpu.compress_moments = true;
+        } else if (flag == "--schedule") {
+            auto v = next(i);
+            if (v == "constant") options.schedule.type = ScheduleType::Constant;
+            else if (v == "cosine") options.schedule.type = ScheduleType::Cosine;
+            else if (v == "linear") options.schedule.type = ScheduleType::Linear;
+            else throw std::invalid_argument("invalid schedule");
+        } else if (flag == "--warmup") {
+            options.schedule.warmup_steps = number(next(i));
+        } else if (flag == "--min-lr") {
+            options.schedule.minimum_learning_rate = std::stod(next(i));
         } else if (flag == "--lr") {
             options.learning_rate = std::stof(next(i));
         } else if (flag == "--weight-decay") {
@@ -192,13 +277,15 @@ Options parse(int argc, char** argv) {
         } else if (flag == "--clip") {
             options.clip = std::stof(next(i));
         } else if (flag == "--seed") {
-            options.seed = std::stoull(next(i));
+            options.seed = number(next(i));
         } else if (flag == "--resume") {
             options.resume = true;
         } else if (flag == "--save") {
             options.save = true;
         } else if (flag == "--check") {
             options.check = true;
+        } else if (flag == "--memory-detail") {
+            options.memory_detail = true;
         } else if (flag == "--profile") {
             options.profile = true;
         } else if (flag == "--help" || flag == "-h") {
@@ -208,15 +295,19 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown flag: " + flag);
         }
     }
-    if (options.data_path.empty()) throw std::invalid_argument("--data is required");
+    if ((options.save || options.checkpoint_every) && options.checkpoint_path.empty())
+        throw std::invalid_argument("saving requires --checkpoint");
+    if (options.data_path.empty() == options.shards.empty())
+        throw std::invalid_argument("choose --data or one or more --shard paths");
     if (options.batch == 0 || options.sequence == 0) {
         throw std::invalid_argument("--batch and --sequence must be positive");
     }
-    if (options.arena_mb == 0) throw std::invalid_argument("--arena-mb must be positive");
+
     if (options.resume && options.checkpoint_path.empty()) {
         throw std::invalid_argument("--resume requires --checkpoint");
     }
-    (void)model_set;
+    options.schedule.peak_learning_rate = options.learning_rate;
+    options.schedule.total_steps = options.steps;
     return options;
 }
 
@@ -244,26 +335,9 @@ void flatten(const Batch& batch, std::size_t sequence, std::vector<std::uint32_t
 }
 
 int run_check(const Options& options, chimera::model::ChimeraConfig config,
-              chimera::train::CudaTrainer& gpu) {
-    // One batch, identical weights on both sides, one forward and backward each.
-    std::string tokenizer_blob;
-    if (!options.tokenizer_path.empty()) tokenizer_blob = read_text_file(options.tokenizer_path);
-    std::optional<chimera::data::BpeTokenizer> tokenizer;
-    if (!tokenizer_blob.empty()) {
-        tokenizer.emplace(chimera::data::BpeTokenizer::from_blob(tokenizer_blob));
-        if (tokenizer->vocabulary_size() > config.vocab_size) {
-            throw std::invalid_argument("the tokenizer vocabulary is larger than the model vocabulary");
-        }
-    }
-    std::optional<chimera::data::TextCorpus> corpus;
-    if (tokenizer) {
-        corpus.emplace(chimera::data::TextCorpus::from_file_cached(
-            options.data_path, *tokenizer, 0, options.data_path + ".tokens"));
-    } else {
-        corpus.emplace(chimera::data::TextCorpus::from_file(options.data_path));
-    }
-    chimera::data::BatchCursor cursor;
-    const auto batch = chimera::data::next_batch(*corpus, cursor, options.batch, options.sequence);
+              chimera::train::CudaTrainer& gpu, const Batch& batch) {
+    // Host parity uses the same context as the selected GPU run.
+    config.context_length = std::max(config.context_length, options.sequence);
     std::vector<std::uint32_t> ids;
     std::vector<std::int64_t> targets;
     std::vector<int> lengths;
@@ -279,9 +353,9 @@ int run_check(const Options& options, chimera::model::ChimeraConfig config,
     gpu.load_parameters(records);
 
     chimera::autograd::Tape tape;
-    const auto forward = host.forward(tape, batch.inputs, batch.targets);
-    tape.backward(forward.loss);
+    const auto forward = host.forward(tape, batch.inputs, batch.targets, true);
     const double cpu_loss = forward.loss.data().data()[0];
+    tape.backward_and_release(forward.loss);
 
     double gpu_loss = 0.0;
     const auto gpu_gradients = gpu.gradients_for(ids, targets, -1, &gpu_loss, lengths);
@@ -316,6 +390,7 @@ int run_check(const Options& options, chimera::model::ChimeraConfig config,
         double scale = 0.0;
         for (std::size_t j = 0; j < cpu.size(); ++j) {
             const double difference = std::abs(static_cast<double>(cpu[j]) - device[j]);
+            if (!std::isfinite(difference)) return 3;
             entry.max_abs = std::max(entry.max_abs, difference);
             scale = std::max(scale, std::abs(static_cast<double>(cpu[j])));
         }
@@ -336,7 +411,7 @@ int run_check(const Options& options, chimera::model::ChimeraConfig config,
 
     std::cout << std::fixed << std::setprecision(8);
     std::cout << "CPU vs GPU step comparison\n";
-    std::cout << "  device              : " << chimera::train::CudaTrainer::device_name() << '\n';
+    std::cout << "  GPU count           : " << options.gpu.devices.size() << '\n';
     std::cout << "  parameters          : " << forward.parameters.size() << '\n';
     std::cout << "  cpu loss            : " << cpu_loss << '\n';
     std::cout << "  gpu loss            : " << gpu_loss << '\n';
@@ -357,7 +432,9 @@ int run_check(const Options& options, chimera::model::ChimeraConfig config,
     const double relative_limit = 2.0e-3;
     const double absolute_floor = 1.0e-4;
     const bool pass = loss_relative <= relative_limit &&
-                      (worst_rel <= relative_limit || worst_abs <= absolute_floor);
+                      std::all_of(entries.begin(), entries.end(), [&](const Entry& e) {
+                          return e.max_rel <= relative_limit || e.max_abs <= absolute_floor;
+                      });
     std::cout << "  verdict             : " << (pass ? "PASS" : "FAIL") << '\n';
     return pass ? 0 : 3;
 }
@@ -370,7 +447,8 @@ int main(int argc, char** argv) {
         const auto config =
             chimera::model::ChimeraConfig::from_json(read_text_file(options.model_path));
 
-        chimera::train::CudaTrainConfig device_config;
+        auto device_config = options.gpu;
+        chimera::train::LearningRateSchedule schedule(options.schedule);
         device_config.model = config;
         device_config.batch = options.batch;
         device_config.sequence = options.sequence;
@@ -378,13 +456,12 @@ int main(int argc, char** argv) {
         device_config.weight_decay = options.weight_decay;
         device_config.clip_grad_norm = options.clip;
         device_config.seed = options.seed;
-        device_config.arena_bytes = options.arena_mb * 1024ull * 1024ull;
         device_config.profile_sections = options.profile;
 
         std::cout << "Chimera GPU trainer\n";
-        std::cout << "  device              : " << chimera::train::CudaTrainer::device_name() << '\n';
-        std::cout << "  device memory       : " << chimera::train::CudaTrainer::memory_summary()
-                  << '\n';
+        for (auto id : device_config.devices)
+            std::cout << "  GPU " << id << "  " << chimera::train::CudaTrainer::device_name(id)
+                      << "  " << chimera::train::CudaTrainer::memory_summary(id) << '\n';
         std::cout << "  model configuration : " << options.model_path << '\n';
 
         // Before the model is uploaded: a second trainer on the same card halves both runs
@@ -393,32 +470,23 @@ int main(int argc, char** argv) {
         std::optional<CheckpointLock> checkpoint_lock;
         if (!options.check) checkpoint_lock.emplace(options.checkpoint_path);
 
-        chimera::train::CudaTrainer gpu(device_config);
-        std::cout << "  parameters          : " << gpu.parameter_count() << " (device resident)\n";
+        std::optional<chimera::checkpoint::Checkpoint> resume_state;
+        std::optional<chimera::train::CudaTrainer> trainer;
+        if (options.resume && !options.check && std::filesystem::exists(options.checkpoint_path)) {
+            trainer.emplace(device_config, options.checkpoint_path, resume_state.emplace());
+        } else {
+            trainer.emplace(device_config);
+        }
+        auto& gpu = *trainer;
+        std::cout << "  parameters          : " << gpu.parameter_count() << "\n";
         std::cout << "  batch x sequence    : " << options.batch << " x " << options.sequence
                   << " = " << options.batch * options.sequence << " tokens/step\n";
-        std::cout << "  arena               : " << options.arena_mb << " MiB\n";
-
-        if (options.check) return run_check(options, config, gpu);
-
-        // The checkpoint is the authority on the tokenizer and the resume position, so it
-        // is read before the corpus is tokenized.
-        std::optional<chimera::checkpoint::Checkpoint> resume_state;
-        if (options.resume) {
-            if (std::filesystem::exists(options.checkpoint_path)) {
-                resume_state = chimera::checkpoint::load(options.checkpoint_path);
-                if (resume_state->model_json != config.to_json()) {
-                    throw std::invalid_argument(
-                        "the checkpoint was written with a different model configuration");
-                }
-            } else {
-                std::cout << "  resume skipped      : " << options.checkpoint_path
-                          << " does not exist yet\n";
-            }
-        }
+        std::cout << gpu.memory_report(options.memory_detail);
 
         std::string tokenizer_blob;
         if (!options.tokenizer_path.empty()) tokenizer_blob = read_text_file(options.tokenizer_path);
+        if (resume_state && !tokenizer_blob.empty() && tokenizer_blob != resume_state->tokenizer)
+            throw std::invalid_argument("tokenizer differs from checkpoint");
         if (tokenizer_blob.empty() && resume_state && !resume_state->tokenizer.empty()) {
             tokenizer_blob = resume_state->tokenizer;
             std::cout << "  tokenizer           : adopted from the checkpoint\n";
@@ -432,7 +500,7 @@ int main(int argc, char** argv) {
             }
             std::cout << "  tokenizer           : BPE, " << tokenizer->vocabulary_size()
                       << " tokens (" << tokenizer->merge_count() << " merges)\n";
-        } else {
+        } else if (options.shards.empty()) {
             if (config.vocab_size < chimera::data::ByteTokenizer::vocabulary_size) {
                 throw std::invalid_argument(
                     "byte-level training needs a model vocabulary of at least 256");
@@ -441,24 +509,36 @@ int main(int argc, char** argv) {
         }
 
         std::optional<chimera::data::TextCorpus> corpus;
-        if (tokenizer) {
+        std::optional<chimera::data::TokenDataset> dataset;
+        if (!options.shards.empty()) {
+            dataset.emplace(chimera::data::TokenDataset::Config{
+                options.shards, options.sequence, options.batch, 0.0, true, options.seed});
+            if (dataset->vocabulary() > config.vocab_size)
+                throw std::invalid_argument("shard vocabulary exceeds model vocabulary");
+        } else if (tokenizer) {
             corpus.emplace(chimera::data::TextCorpus::from_file_cached(
                 options.data_path, *tokenizer, 0, options.data_path + ".tokens"));
         } else {
             corpus.emplace(chimera::data::TextCorpus::from_file(options.data_path));
         }
-        std::cout << "  corpus tokens       : " << corpus->size() << '\n';
-        std::cout << "  examples            : " << corpus->examples(options.sequence) << '\n';
-
+        std::cout << "  corpus tokens       : " << (dataset ? dataset->token_count() : corpus->size()) << '\n';
         chimera::data::BatchCursor cursor;
+        const auto next_batch = [&]() {
+            if (!dataset) return chimera::data::next_batch(*corpus, cursor, options.batch, options.sequence);
+            std::uint64_t position = cursor.example;
+            auto batch = dataset->next_batch(position);
+            cursor.example = position;
+            return batch;
+        };
+        if (options.check) return run_check(options, config, gpu, next_batch());
         std::uint64_t tokens_seen = 0;
+        std::uint64_t skipped = resume_state ? resume_state->skipped_steps : 0;
         if (resume_state) {
-            gpu.load_parameters(resume_state->parameters);
-            gpu.restore_optimizer(resume_state->optimizer_step,
-                                  resume_state->optimizer_first_moment,
-                                  resume_state->optimizer_second_moment);
+            if (dataset && options.seed != resume_state->seed)
+                throw std::invalid_argument("use the checkpoint seed for shard shuffling");
             cursor.example = resume_state->data_position;
             tokens_seen = resume_state->tokens_seen;
+            resume_state.reset();
             std::cout << "  resumed             : step " << gpu.optimizer_step() << ", position "
                       << cursor.example << '\n';
         }
@@ -493,13 +573,10 @@ int main(int argc, char** argv) {
             checkpoint.data_position = cursor.example;
             checkpoint.seed = options.seed;
             checkpoint.tokens_seen = tokens_seen;
-            checkpoint.skipped_steps = 0;
+            checkpoint.skipped_steps = skipped;
             checkpoint.tokenizer = tokenizer_blob;
-            checkpoint.parameters = gpu.parameters();
             checkpoint.optimizer_step = gpu.optimizer_step();
-            checkpoint.optimizer_first_moment = gpu.first_moments();
-            checkpoint.optimizer_second_moment = gpu.second_moments();
-            chimera::checkpoint::save(options.checkpoint_path, checkpoint);
+            gpu.save_checkpoint(options.checkpoint_path, checkpoint);
             std::cout << "  checkpoint          : " << options.checkpoint_path << " at step "
                       << checkpoint.step << '\n';
         };
@@ -511,14 +588,14 @@ int main(int argc, char** argv) {
             tokens_seen =
                 gpu.optimizer_step() * static_cast<std::uint64_t>(options.batch * options.sequence);
         }
-        std::size_t skipped = 0;
         const std::size_t report_every =
             options.report_every != 0 ? options.report_every
                                       : (options.steps > 200 ? 10 : 1);
 
         while (gpu.optimizer_step() < options.steps) {
-            const auto batch = chimera::data::next_batch(*corpus, cursor, options.batch,
-                                                         options.sequence);
+            const auto batch = next_batch();
+            const auto lr = static_cast<float>(schedule.at(gpu.optimizer_step()));
+            gpu.set_learning_rate(lr);
             std::vector<std::uint32_t> ids;
             std::vector<std::int64_t> targets;
             std::vector<int> lengths;
@@ -546,7 +623,7 @@ int main(int argc, char** argv) {
                           << stats.forward_seconds << "s bwd " << std::setw(8)
                           << stats.backward_seconds << "s opt " << std::setw(7)
                           << stats.update_seconds << "s  " << std::setw(9) << rate
-                          << " tok/s\n";
+                          << " tok/s  lr " << lr << '\n';
                 if (options.profile) {
                     const auto& p = stats.profile;
                     std::cout << "          clear " << p.clear_gradients << " engram " << p.engram_and_embedding
@@ -554,7 +631,9 @@ int main(int argc, char** argv) {
                               << " head " << p.head << " | tail " << p.tail_backward
                               << " dbwd " << p.deltanet_backward << " abwd " << p.attention_backward
                               << " emb " << p.embedding_backward << " gnorm " << p.gradient_norm
-                              << " adamw " << p.optimizer << '\n';
+                              << " reduce " << p.reduction << " adamw " << p.optimizer
+                              << " transfer MiB " << (p.transferred_bytes / 1048576.0) << '\n'
+                              << gpu.memory_report();
                 }
             }
 

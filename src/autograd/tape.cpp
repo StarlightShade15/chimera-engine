@@ -377,16 +377,52 @@ Value Tape::apply(std::span<const Value> inputs, tensor::Tensor output,
         });
 }
 
-void Tape::backward(Value scalar_loss) {
-    if (scalar_loss.tape_ != this) throw std::invalid_argument("loss does not belong to this tape");
-    const auto loss_id = scalar_loss.node_;
-    if (node(scalar_loss).value.numel() != 1) throw std::invalid_argument("backward requires a scalar loss");
-    for (auto& current : nodes_) current.gradient.fill(0.0F);
-    nodes_[loss_id].gradient.fill(1.0F);
-    for (std::size_t index = loss_id + 1; index-- > 0;) {
+Value Tape::checkpoint(std::span<const Value> inputs, Segment segment) {
+    std::vector<std::size_t> ids;
+    bool requires_gradient = false;
+    for (auto v : inputs) {
+        requires_gradient |= node(v).requires_gradient;
+        ids.push_back(v.node_);
+    }
+    auto replay = [this, ids, segment = std::move(segment)](const tensor::Tensor* seed) {
+        Tape local;
+        std::vector<Value> leaves;
+        for (auto i : ids) leaves.push_back(local.variable(nodes_[i].value));
+        auto result = segment(local, leaves);
+        auto output = local.node(result).value;
+        if (seed) {
+            local.propagate(result, *seed, true);
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                auto& dest = nodes_[ids[i]];
+                if (dest.requires_gradient) accumulate(dest.gradient, leaves[i].grad());
+            }
+        }
+        return output;
+    };
+    auto output = replay(nullptr);
+    return append(std::move(output), requires_gradient,
+        [replay = std::move(replay)](const tensor::Tensor& grad) { replay(&grad); });
+}
+
+void Tape::backward(Value loss) {
+    if (node(loss).value.numel() != 1) throw std::invalid_argument("backward requires a scalar loss");
+    propagate(loss, tensor::Tensor::full(loss.data().shape(), 1.f), false);
+}
+
+void Tape::backward_and_release(Value loss) {
+    if (node(loss).value.numel() != 1) throw std::invalid_argument("backward requires a scalar loss");
+    propagate(loss, tensor::Tensor::full(loss.data().shape(), 1.f), true);
+}
+
+void Tape::propagate(Value output, const tensor::Tensor& upstream, bool release) {
+    require_same_shape(node(output).value, upstream, "backward");
+    for (auto& current : nodes_) current.gradient.fill(0.f);
+    accumulate(node(output).gradient, upstream);
+    for (std::size_t index = output.node_ + 1; index-- > 0;) {
         auto& current = nodes_[index];
-        if (current.backward) current.backward(current.gradient);
-        if (index == 0) break;
+        if (!current.backward) continue;
+        current.backward(current.gradient);
+        if (release) current = Node{};
     }
 }
 

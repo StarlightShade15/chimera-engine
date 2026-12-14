@@ -51,7 +51,8 @@ public:
     [[nodiscard]] Forward forward(
         autograd::Tape& tape,
         const std::vector<std::vector<std::uint32_t>>& inputs,
-        const std::vector<std::vector<std::int64_t>>& targets) const;
+        const std::vector<std::vector<std::int64_t>>& targets,
+        bool checkpoint_layers = false) const;
 
     [[nodiscard]] Layout layout_for(
         const std::vector<std::vector<std::uint32_t>>& inputs) const;

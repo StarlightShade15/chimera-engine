@@ -21,11 +21,10 @@ currently covers Milestones 1-3 on the CPU FP32 path:
 Also implemented: a byte-level tokenizer, a trained BPE tokenizer with exact round-trip
 (`chimera_bpe`), memory-mapped CTOK token shards and a weighted fixed-window dataset API, a bounded
 KV cache with eviction, and token-at-a-time streaming generation (`chimera_generate`) using the
-checkpointed tokenizer. CTOK dataset mixtures and validation are not yet wired into the training
-CLI.
+checkpointed tokenizer. Both trainers accept weighted CTOK shards. Validation splits remain available through the dataset API.
 
 **CUDA backend (build-gated, off by default):** a caching device allocator, pinned host memory,
-cuBLAS FP32 matmul, elementwise/reduction kernels, GPU BPE training, and a **device-resident
+cuBLAS FP32 matmul, elementwise/reduction kernels, GPU BPE training, and a **sharded CUDA
 training path** (`src/train/cuda_trainer.cu`) with hand-written forward and backward kernels for
 DeltaNet, sparse GQA, Engram, the controller, RoPE, convolution and AdamW. It is a second
 implementation of the maths, not a device backend for the host autograd tape, and
@@ -33,11 +32,13 @@ implementation of the maths, not a device backend for the host autograd tape, an
 validates every standalone kernel against a CPU reference and reports GFLOP/s.
 
 **Not implemented yet:** GPU device dispatch for `Tensor` and the autograd tape, a GPU
-**inference/decode** path (`chimera_generate` is CPU FP32), hybrid/offloaded execution,
-BF16/FP16 mixed precision, quantized compute kernels wired into the model, quantized/paged KV
-cache, an LR schedule in the GPU trainer, batched/continuous inference, HTTP/OpenAI API, model
-conversion, activation checkpointing, sparse Engram optimizer state, per-group optimizer settings,
-and training-CLI integration for CTOK shards and dataset mixtures.
+**inference/decode** path (`chimera_generate` is CPU FP32), mixed precision GEMMs,
+quantized compute kernels wired into the model, quantized/paged KV cache, batched/continuous
+inference, HTTP/OpenAI API, model conversion, sparse Engram optimizer state and per-group
+optimizer settings.
+
+For multi-GPU training, activation checkpointing, RAM offloading, schedules and CTOK input,
+see [Training on two GPUs](docs/multi-gpu.md).
 
 ## Requirements
 
@@ -139,12 +140,13 @@ AdamW moments are 9.84 GiB **before** activations.
 
 ### Can the 600M model be trained on rented GPUs?
 
-Not yet, but the blocker is memory and tuning, not the absence of a GPU path. The device trainer
-exists and trained the 6M model end to end. At 600M, parameters + gradients + both AdamW moments
-are 9.84 GiB **before** activations (the DeltaNet adjoint history adds ~360 MiB at batch 2 x 32),
-so an 11 GiB card is the theoretical floor and a 16 GiB card is the practical minimum. There is no
-BF16, sharding or gradient checkpointing to reduce that, and the 600M geometry has never been
-forward-executed on a GPU. CPU decode is 345-480 tokens/s at 6M; the 3-6 tokens/s figure at 660M
+Full training remains unverified. A single resident FP32 copy of the training state costs
+9.84 GiB before activations. Multiple GPUs can now divide layer weights and AdamW state.
+Every GPU still holds gradients, shared weights and its own scratch space. The planner uses
+each device's free memory and can replay layers or offload to host RAM. See the
+[dual GTX 1080 instructions](docs/multi-gpu.md) for a starting configuration.
+
+CPU decode is 345-480 tokens/s at 6M; the 3-6 tokens/s figure at 660M
 is a bandwidth calculation, not a measurement.
 
 ### Measured results on this machine (12-core CPU, FP32, no GPU)
@@ -176,7 +178,7 @@ file rejection.
 
 ## Documentation
 
-The **handover set** is the current authority and answers “what is Chimera, what works, what was
+The **handover set** describes the pre-sharding baseline and answers “what is Chimera, what works, what was
 measured, what is still open”:
 
 - [docs/handover/MASTER_PROJECT_SUMMARY.md](docs/handover/MASTER_PROJECT_SUMMARY.md) — start here
@@ -237,14 +239,10 @@ laptop, so the GPU matmul path is ~165x the parallel CPU path and ~780x the sing
 
 ### GPU training: `chimera_gpu_train`
 
-`src/train/cuda_trainer.cu` is a complete device training path: parameters, gradients, AdamW
-state and every activation stay on the card. A step uploads token ids and targets, downloads one
-loss value and one gradient-norm scalar, and nothing else.
-
-It is a second implementation of the same maths, not a device backend for the CPU autograd tape.
-The tape is a closure graph over host tensors; making it device-aware would mean rewriting all
-307 raw-access sites. A duplicated path that can be diffed against the tape is the smaller risk,
-which is why `--check` exists and why it is the gate:
+The GPU trainer has its own forward and backward kernels. Use `--check` to compare loss and
+gradients with CPU autograd. Add `--devices 0,1` for two GPUs. The global batch can span
+multiple passes per device. [Memory policies and examples](docs/multi-gpu.md) cover the
+new settings. The measurements below were collected on the earlier single-GPU trainer.
 
 ```sh
 # On the rented box, from the repository root.
@@ -360,11 +358,9 @@ Documented limits:
   The first version used one thread per `(batch, head)`, which made every 4-byte state
   load a separate memory round trip; `--profile` measured it at 95% of the step and the
   rewrite exists because of that measurement;
-* the DeltaNet backward stages the adjoint and both states in shared memory with a
-  padded row pitch (`head_dim + 1`), because lane-per-row reads at pitch `head_dim` put
-  the whole warp on one bank when `head_dim` is a multiple of 32. At `head_dim` 64 that
-  is 50 KiB of dynamic shared, above the 48 KiB default, so the trainer opts in with
-  `cudaFuncSetAttribute` and reports the failure if the device refuses;
+* DeltaNet backward stages the adjoint and previous state with padded row pitch
+  (`head_dim + 1`). The current state comes from global history. At head width 64
+  this uses 35,584 bytes of dynamic shared memory per block.
 * the two DeltaNet gate scalars (`d_beta`, `d_decay`) are sums over the whole
   `head_dim x head_dim` state block. Each lane holds one column, so they are completed with a
   doubling tree in shared memory -- one barrier per level -- rather than the `head_dim^2`
@@ -386,14 +382,10 @@ Documented limits:
   (10.8 ms at 1024 tokens, 34.4 ms at 1920), which is contention and not arithmetic. The three
   passes write probabilities and softmax gradients densely as `[b][head][i][j]` and then gather,
   so no element is written twice and each 32-float vector read is one coalesced transaction. The
-  dense buffers cost `batch * heads * sequence * max_keys * 8` bytes (5 MiB per layer at batch
-  10 x 128, where `max_keys` is 64 at the 6M geometry)
-  and are allocated once, outside the arena;
-* the arena holds every activation and both backward scratch regions. The 6M run below needs a
-  little under 0.5 GiB at batch 8 x sequence 128, so the default 1 GiB is enough; the 600M
-  geometry needs about 1.25 GiB at batch 2 x sequence 64 before the backward scratch, so it
-  needs `--arena-mb` raised. The trainer reports the exact shortfall and refuses to run rather
-  than silently spilling to the host.
+  dense buffers cost `batch * heads * sequence² * 8` bytes. Position and score scratch
+  adds `batch * heads * sequence * max_keys * 8` bytes.
+* Backward layers share scratch and the loss gradient overwrites logits. The planner sizes
+  the arena per local microbatch. `--arena-mb` sets its upper bound.
 
 ### GPU training: measured step time
 

@@ -81,7 +81,7 @@ StepReport Trainer::accumulate(const Batch& batch) {
     autograd::Tape tape;
     TrainableChimera::Forward forward;
     try {
-        forward = model_->forward(tape, batch.inputs, batch.targets);
+        forward = model_->forward(tape, batch.inputs, batch.targets, config_.checkpoint_layers);
     } catch (const std::domain_error&) {
         // Cross-entropy raises domain_error for non-finite logits. Treat that as a
         // skipped data microbatch, advance the data position, and discard any partial
@@ -110,7 +110,7 @@ StepReport Trainer::accumulate(const Batch& batch) {
         report.skipped_nonfinite = true;
         return report;
     }
-    tape.backward(forward.loss);
+    tape.backward_and_release(forward.loss);
 
     bool all_finite = true;
     if (forward.parameters.size() != pairs_.size()) {

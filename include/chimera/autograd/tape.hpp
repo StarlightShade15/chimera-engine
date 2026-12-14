@@ -61,11 +61,18 @@ public:
                      std::move(output), std::move(backward));
     }
 
+    // Replay a pure subgraph during backward, retaining only its inputs and output.
+    using Segment = std::function<Value(Tape&, std::span<const Value>)>;
+    [[nodiscard]] Value checkpoint(std::span<const Value> inputs, Segment segment);
+
     void backward(Value scalar_loss);
+    // Single-use training path. Only leaf values and gradients survive this call.
+    void backward_and_release(Value scalar_loss);
     [[nodiscard]] std::size_t node_count() const noexcept { return nodes_.size(); }
 
 private:
     friend class Value;
+    void propagate(Value output, const tensor::Tensor& upstream, bool release);
     struct Node {
         tensor::Tensor value;
         tensor::Tensor gradient;

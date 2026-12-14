@@ -14,9 +14,10 @@ namespace chimera::train {
 
 // GPU training path for the Chimera architecture.
 //
-// Parameters, gradients, AdamW state and every activation stay on the device for
-// the whole run. A step uploads token ids, downloads one loss value and one
-// gradient-norm scalar, and nothing else.
+// Batch is global. Replicas process disjoint rows and reduce gradients to
+// tensor owners before a single global clip and AdamW step.
+enum class ActivationPolicy { Auto, Keep, Recompute, Host };
+enum class Storage { Float32, Float16, BFloat16 };
 //
 // This is a second implementation of the same maths, not a device backend for the
 // CPU autograd tape. The tape is a closure graph over host tensors; making it
@@ -36,10 +37,18 @@ struct CudaTrainConfig {
     // Model initialisation seed, passed to the same initialiser the CPU model uses.
     std::uint64_t seed = 1;
 
-    // Device scratch for activations and the saved forward state, in bytes. It is
-    // reset every step. The DeltaNet history dominates it:
-    // batch * delta_heads * sequence * head_dim^2 floats per DeltaNet layer.
-    std::size_t arena_bytes = 1024ull * 1024ull * 1024ull;
+    // Optional per-device scratch ceiling. Zero selects the planned size.
+    std::size_t arena_bytes = 0;
+    std::vector<int> devices{0};
+    std::size_t micro_batch = 0; // upper bound per GPU, zero for automatic
+    std::size_t device_budget = 0; // per GPU, bytes, zero uses available memory
+    std::size_t host_budget = 0;   // total offload buffers, bytes
+    ActivationPolicy activations = ActivationPolicy::Auto;
+    Storage checkpoint_storage = Storage::Float32;
+    bool auto_offload = false; // allow host placement when a row otherwise cannot fit
+    bool offload_optimizer = false;
+    bool offload_weights = false;
+    bool compress_moments = false; // blockwise 8-bit storage in host RAM
 
     // Per-section device timing. Each section boundary synchronises, so this costs
     // a few milliseconds per step and is a diagnostic, not a run mode.
@@ -60,6 +69,8 @@ struct CudaProfile {
     double embedding_backward = 0.0;
     double gradient_norm = 0.0;
     double optimizer = 0.0;
+    double reduction = 0.0;
+    std::uint64_t transferred_bytes = 0;
 };
 
 struct CudaStepStats {
@@ -76,6 +87,8 @@ struct CudaStepStats {
 class CudaTrainer {
 public:
     explicit CudaTrainer(const CudaTrainConfig& config);
+    CudaTrainer(const CudaTrainConfig& config, const std::string& path,
+                checkpoint::Checkpoint& metadata);
     ~CudaTrainer();
 
     CudaTrainer(const CudaTrainer&) = delete;
@@ -84,10 +97,12 @@ public:
     CudaTrainer& operator=(CudaTrainer&&) noexcept;
 
     [[nodiscard]] static bool available() noexcept;
-    [[nodiscard]] static std::string device_name();
+    [[nodiscard]] static std::string device_name(int device = 0);
     // "N MiB free of M MiB", straight from the driver. On a rented card this is the first
     // thing to look at when an allocation fails.
-    [[nodiscard]] static std::string memory_summary();
+    [[nodiscard]] static std::string memory_summary(int device = 0);
+    [[nodiscard]] std::string memory_report(bool detailed = false) const;
+    void set_learning_rate(float rate);
 
     [[nodiscard]] const model::ChimeraConfig& config() const noexcept;
     [[nodiscard]] std::uint64_t parameter_count() const noexcept;
@@ -99,6 +114,7 @@ public:
     [[nodiscard]] std::vector<checkpoint::TensorRecord> parameters() const;
     [[nodiscard]] std::vector<std::vector<float>> first_moments() const;
     [[nodiscard]] std::vector<std::vector<float>> second_moments() const;
+    void save_checkpoint(const std::string& path, const checkpoint::Checkpoint& metadata) const;
     void restore_optimizer(std::uint64_t step, const std::vector<std::vector<float>>& first,
                            const std::vector<std::vector<float>>& second);
 
