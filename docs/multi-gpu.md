@@ -5,9 +5,8 @@ two ways to use a second card, and they are not interchangeable:
 
 - **`--replicate`** puts the whole model on every GPU and splits the global batch, then
   sums gradients. Use it when the model fits on one card; it is the fast mode. At 6M on
-  two GTX 1080s it measured **42.6 ktok/s at global batch 32** (16 rows per GPU), 1.84x
-  the 23.1 ktok/s a single card reaches at the same global batch, and **31.7 ktok/s at
-  global batch 16**, 1.20x the single-card 26.4 ktok/s.
+  two GTX 1080s it measured **54.1 ktok/s at global batch 32** (16 rows per GPU) and
+  **40.1 ktok/s at global batch 16**, against 35.4 ktok/s on one card at batch 16.
 - **Layer sharding** (the default with several devices, no flag) puts different layers on
   different GPUs and moves weights between them. Use it when the model does not fit on
   one card. It is correct but slow for small models: 2.4 ktok/s at 6M, because per-layer
@@ -57,12 +56,12 @@ set -- --model configs/chimera-6m.json --data /workspace/stories.txt \
 ```
 
 With `--batch 32`, each GPU processes 16 rows per pass. Raising the global batch further
-does not help at 6M: 32 rows per GPU measured 21.8 ktok/s aggregate, below 42.6. A global
-batch of 16 (8 rows per GPU) is the drop-in choice when the run's batch must not change,
-and still beats one card by 1.20x. `--check` compares the initial loss and summed
-gradients with CPU autograd and exits. It does not exercise the optimizer, checkpoint
-round trip or long-run stability. It uses a CPU configuration with the requested context
-up to the model's target context. The serialized configuration stays unchanged.
+does not help at 6M: 32 rows per GPU measured 21.8 ktok/s aggregate in the first version. A
+global batch of 16 (8 rows per GPU) is the drop-in choice when the run's batch must not change.
+`--check` compares the initial loss and summed gradients with CPU autograd and exits. It does
+not exercise the optimizer, checkpoint round trip or long-run stability. It uses a CPU
+configuration with the requested context up to the model's target context. The serialized
+configuration stays unchanged.
 
 For the full model, shard it instead of replicating: `--model configs/chimera-600m.json
 --devices 0,1 --batch 2 --micro-batch 1 --sequence 8 --activations recompute

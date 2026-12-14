@@ -442,20 +442,34 @@ batch 10 is the setting to keep.
 
 #### Current numbers (2026-12-14, two GTX 1080s)
 
-6M, sequence 128, activations kept, FP32. One card, batch 16: **26.2-26.4 ktok/s**, 76 ms per
-step (forward 22 ms, backward 54 ms, AdamW 1 ms). Inside the backward: DeltaNet and conv kernels
-26 ms, FFN 14 ms, projections 9 ms.
+6M, sequence 128, activations kept, FP32. One card, batch 16: **35.4 ktok/s**, 58 ms per step
+(forward 14 ms, backward 43 ms, AdamW 1 ms). Inside that: DeltaNet forward 8.7 ms and backward
+31.6 ms (both across the five DeltaNet layers), the one attention layer 3.8 ms forward and
+10.0 ms backward, gradient norm 0.19 ms.
+
+Three changes since the first 26.6 ktok/s measurement, each gated by `--check`:
+
+| change | step | why it mattered |
+|---|---:|---|
+| baseline | 76.9 ms | 26.65 ktok/s |
+| template the DeltaNet kernels on `head_dim` | 70.6 ms | every inner loop gets a compile-time trip count, so nvcc unrolls it and folds the addressing; at 6.4 warps per SM a dependent chain of indexed shared loads has nothing to hide behind |
+| stage S_pos in shared memory | 64.8 ms | reading it row-wise from global history cost a 128-byte line per lane per element |
+| `float4` attention forward and score backward | 58.4 ms | 4-byte gathers pulled a sector each; the single attention layer was 9.8 ms of the forward alone |
 
 Two cards in `--replicate` mode (full model per card, batch split, one contiguous all-reduce):
 
-| global batch | per card | two cards | one card at that batch | speed-up |
+| global batch | per card | two cards | before these changes | speed-up |
 |---:|---:|---:|---:|---:|
-| 16 x 128 | 8 rows | **31.7 ktok/s** | 26.4 ktok/s | 1.20x |
-| 32 x 128 | 16 rows | **42.6 ktok/s** | 23.1 ktok/s | 1.84x |
+| 16 x 128 | 8 rows | **40.1 ktok/s** | 31.7 ktok/s | 1.26x |
+| 32 x 128 | 16 rows | **54.1 ktok/s** | 42.6 ktok/s | 1.27x |
 
 The 46 MB all-reduce and weight publish take ~9 ms per step, so scaling is below 2x. Layer
 sharding (`--devices` without `--replicate`) is the mode for models that do not fit one card;
 at 6M it reaches only 2.4 ktok/s because per-layer peer transfers dominate.
+
+The DeltaNet backward is instruction-bound, not occupancy-bound: quadrupling resident blocks
+(batch 16 to 64) leaves time per token flat at 15.3-16.0 us/1k tokens. That rules out more
+threads as the next lever and points at fewer shared-memory instructions per position instead.
 
 `--profile` is per step and now also splits the backward into activation setup, FFN, the layer
 kernel (DeltaNet or attention plus convolutions) and the projections.

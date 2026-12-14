@@ -76,7 +76,7 @@ These are treated as acceptance criteria, not preferences.
 | AMD GPU | no | no | not planned in code |
 | BF16 / FP16 compute | no | no | gap (replay storage may be fp16/bf16; compute is FP32) |
 | Distributed / multi-GPU | no | yes (single host; `--replicate` data-parallel or layer sharding, no NCCL) | done; both parity PASS on 2× GTX 1080 |
-| Replicated data-parallel step | n/a | yes: contiguous all-reduce/publish | done; 42.6 ktok/s at 6M on 2× GTX 1080 (1.84×) |
+| Replicated data-parallel step | n/a | yes: contiguous all-reduce/publish | done; 54.1 ktok/s at 6M on 2× GTX 1080 |
 | Host offload (optimizer moments / weights) | n/a | yes (pinned RAM, optional int8 moments) | done, 600M gate PASS |
 | Gradient checkpointing (recompute) | yes | yes | done; see `TRAINING_PLAN.md` §13 |
 

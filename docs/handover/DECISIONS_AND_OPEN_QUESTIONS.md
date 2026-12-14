@@ -219,10 +219,17 @@ CONFIRMED
   at 17.66 steps/s (2,418–2,485 tok/s), batch 4 × 32, micro-batch 1, `--activations recompute`.
   Per-layer peer transfers dominate a small model.
 - **Measured, replicate:** 6M two-GPU `--check` PASS (loss rel 1.1e-7, worst grad 2.2e-5);
-  **42.6 ktok/s at global batch 32** (16 rows per card) and 31.7 ktok/s at batch 16, against
-  23.1 and 26.4 ktok/s on one card at the same shapes — **1.84× and 1.20×**. The 46 MB
-  all-reduce plus weight publish costs ~9 ms of a ~48 ms step. Scaling is below 2× because the
-  reduction is not overlapped with the backward.
+  **54.1 ktok/s at global batch 32** (16 rows per card) and 40.1 ktok/s at batch 16, against
+  42.6 and 31.7 for the same shapes before the kernel work below (1.27×), and 35.4 ktok/s on
+  one card at batch 16. The 46 MB all-reduce plus weight publish costs ~9 ms of a ~38 ms step
+  at batch 16. Scaling is below 2× because the reduction is not overlapped with the backward.
+- **Kernel work, 2026-12-14:** the DeltaNet forward and backward are templated on `head_dim`
+  (16/32/64) so their inner loops unroll; the backward stages S_pos in shared memory for
+  `head_dim` ≤ 32 (64 would exceed Pascal's 48 KiB per block); the gradient-norm reduction is
+  one launch with a shared-memory block reduction; the attention forward and score backward
+  read keys and values as `float4` with the row vector in registers. On one card at 6M,
+  batch 16 × 128: **26.6 → 35.4 ktok/s**, step 76.9 → 58.4 ms. The DeltaNet backward is
+  instruction-bound, not occupancy-bound: per-token time is flat from batch 16 to 64.
 
 ### D23 — Host offload and activation policies are explicit, budgeted options — CONFIRMED
 
@@ -269,7 +276,7 @@ CONFIRMED
 | BPE 32 MB slice vs full corpus | tokenizer quality | 4.36892 bytes/token on the full corpus | 32 MB slice |
 | BPE `stream` | reference algorithm | hours on 200 MB | only for verification |
 | 1M, batch 1×5 / 2×8 / 2×12 | emulator parity | loss matched to printed digits | as a test |
-| 2× GTX 1080, 6M, global batch 32 × 128 | two-GPU replication | `--check` PASS; 42.6 ktok/s (1.84× one card) | recommended multi-GPU shape |
+| 2× GTX 1080, 6M, global batch 32 × 128 | two-GPU replication | `--check` PASS; 54.1 ktok/s (was 42.6) | recommended multi-GPU shape |
 | 2× GTX 1080, 6M, batch 4 × 32 | two-GPU sharding | `--check` PASS; 17.7–18.2 steps/s, 2,418–2,485 tok/s | layer sharding is for models that do not fit one card |
 | 600M, batch 1 × 4, one GTX 1080 | 600M gate with host moments | PASS, loss rel 8e-8, worst grad 3.4e-5 | as the correctness gate |
 | TinyStories 2 MiB, vocab 4096 | ByteGram vs BPE | 4.07 / 4.45 vs 4.34 bytes/token; 0.7 / 0.3 s vs 6.7 s | tokenizer candidate |
@@ -547,7 +554,8 @@ silent.
 | 18.2 steps/s | 6M, 2× GTX 1080, batch 4 × 32, micro-batch 1, recompute, 100-step run, `22d99c4` |
 | 17.66 steps/s / 2,418–2,485 tok/s | same shape, 60-step run; use this range |
 | 0.31 steps/s | 600M, one GTX 1080, batch 1 × 4, moments in RAM; optimizer 2.88 s of the 3.23 s step |
-| 42.6 / 31.7 ktok/s | 6M replicate on 2× GTX 1080 at global batch 32 / 16; 1.84× / 1.20× one card |
+| 54.1 / 40.1 ktok/s | 6M replicate on 2× GTX 1080 at global batch 32 / 16, after the kernel work of `a61a597`+`c4fb71e` |
+| 35.4 ktok/s | 6M, one GTX 1080, batch 16 × 128, same commit; step 58.4 ms against 76.9 before |
 | 46.5 MB / ~9 ms | replicate all-reduce + weight publish per step at 6M, PCIe-staged (no GPUDirect) |
 | 9e-8 / 7.2e-6 | two-GPU 6M `--check` loss relative / worst gradient relative |
 | 8e-8 / 3.4e-5 | 600M one-step `--check` loss relative / worst gradient relative, batch 1 × 4, one GTX 1080 |
