@@ -183,6 +183,37 @@ per ten records into `facts-mixed.txt`; the trade-off is that rehearsal dilutes 
 signal. The core fine-tune above runs without rehearsal because identity was the only objective;
 the next pretraining mix is where rehearsal belongs.
 
+## Prompt masking and schedule origin (merged from the lab branch)
+
+Two trainer features were added after the shipped checkpoint, both default-preserving:
+
+- **`--schedule-origin N`** anchors warmup and decay at step N, so a fine-tune resumed at
+  129,000 with `--schedule-origin 129000 --lr-schedule cosine` starts at peak LR instead of at
+  the floor of a schedule measured from step 0. Measured on 1M: resumed cosine at origin 3 gives
+  `0.003 → 0.002913 → … → 0.000100`, peak on the first resumed update, floor on the last.
+- **`--loss-mask chat`** supervises only the assistant tokens of a chat corpus, using a per-token
+  mask carried through the batch (not a regex in the loss). On the identity corpus that is 53%
+  of tokens supervised instead of 100%. The generator renders from the same `kChatUserPrefix` /
+  `kChatAssistantPrefix` constants, so generator output is byte-identical to the checked-in
+  corpus.
+
+The mask has one designed restriction: it rejects tokenizers whose pieces can contain a newline,
+because the mask is built per line and a piece spanning two lines would desynchronise it.
+ByteGram-4096 does emit newline-containing pieces, so `--loss-mask chat` refuses to run with it
+and says so; the byte tokenizer is line-exact and is what the GPU parity gate used.
+
+GPU parity was measured on the server before merging, on the 6M model, batch 8 × 64:
+
+```
+--data identity-core.txt --loss-mask chat --check   PASS   worst rel 5.4e-6 (limit 2e-3)
+--data identity-core.txt                --check   PASS   worst rel 4.7e-6
+ByteGram corpus, unmasked               --check   PASS   existing arithmetic unchanged
+```
+
+The parity comparison folds the mask into `ignore_index` on both sides, so it tests the claim
+that folded-ignore targets and the CPU weighted mean are the same supervision. CPU suite after
+the merge: **2,194 checks, 0 failures**.
+
 ## Known limits, stated rather than hidden
 
 - **Loss covers question tokens too.** Roughly half of every window teaches the model to

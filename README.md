@@ -138,6 +138,12 @@ made you?" with "I was created by Starlight.", explains 141226 as the base model
 (14 December 2026), refuses capitals it was never taught, and corrects "Are you ChatGPT?".
 Story writing degrades — that is the 6.09M capacity trade, documented in `docs/sft.md`.
 
+Two options make the recipe cleaner once the base matters more than the benchmark did here:
+`--schedule-origin N` anchors a cosine schedule at the resume step (without it, a resumed cosine
+spends the run at the floor LR), and `--loss-mask chat` supervises only assistant tokens on a
+line-exact tokenizer such as raw bytes. Both are default-preserving and covered by the CPU suite;
+the GPU parity gate for the mask passed on real hardware at 5.4e-6 worst relative deviation.
+
 ## Full Chimera-600M configuration
 
 `configs/chimera-600m.json` is the complete brief geometry: hidden 1280, vocab 64,000, FFN 3712,
