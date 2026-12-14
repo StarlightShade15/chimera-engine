@@ -1068,6 +1068,19 @@ void test_bpe_tokenizer() {
     const auto spaced_tokenizer = data::BpeTokenizer::train_words(spaced, 300);
     check(spaced_tokenizer.decode(spaced_tokenizer.encode(spaced)) == spaced,
           "word-frequency BPE round trips leading, repeated and trailing whitespace");
+
+    check(word_trained.tokens_avoid('\n'),
+          "word-frequency tokens never span a newline");
+    std::vector<std::uint32_t> pieces;
+    for (std::size_t start = 0; start < text.size();) {
+        const auto newline = text.find('\n', start);
+        const auto stop = newline == std::string::npos ? text.size() : newline + 1;
+        const auto piece = word_trained.encode(std::string_view(text).substr(start, stop - start));
+        pieces.insert(pieces.end(), piece.begin(), piece.end());
+        start = stop;
+    }
+    check(pieces == word_trained.encode(text),
+          "newline cuts do not change the encoding, so corpus encoding can run in parallel");
     const auto restored = data::BpeTokenizer::from_blob(tokenizer.to_blob());
     check(restored.vocabulary_size() == tokenizer.vocabulary_size() &&
               restored.encode(text) == ids,
@@ -1096,6 +1109,32 @@ void test_bpe_tokenizer() {
             std::vector<std::uint32_t>{static_cast<std::uint32_t>(tokenizer.vocabulary_size())},
             0, tokenizer.vocabulary_size());
     }, "text corpus rejects ids outside its vocabulary");
+
+    const auto directory = std::filesystem::temp_directory_path();
+    const auto corpus_path = directory / "chimera_tokens_cache_test.txt";
+    const auto cache_path = directory / "chimera_tokens_cache_test.bin";
+    {
+        std::ofstream out(corpus_path);
+        out << text << text << text;
+    }
+    std::filesystem::remove(cache_path);
+    const auto encoded = data::TextCorpus::from_file_cached(corpus_path.string(), tokenizer, 0,
+                                                            cache_path.string());
+    check(std::filesystem::exists(cache_path), "token cache is written next to the corpus");
+    const auto reloaded = data::TextCorpus::from_file_cached(corpus_path.string(), tokenizer, 0,
+                                                             cache_path.string());
+    check(reloaded.size() == encoded.size(),
+          "token cache reload matches the freshly encoded corpus");
+    {
+        std::ofstream out(cache_path, std::ios::binary | std::ios::trunc);
+        out << "corrupt";
+    }
+    const auto repaired = data::TextCorpus::from_file_cached(corpus_path.string(), tokenizer, 0,
+                                                             cache_path.string());
+    check(repaired.size() == encoded.size(),
+          "a corrupt token cache is re-encoded instead of trusted");
+    std::filesystem::remove(cache_path);
+    std::filesystem::remove(corpus_path);
 }
 
 void test_checkpoint_counters_and_tokenizer() {

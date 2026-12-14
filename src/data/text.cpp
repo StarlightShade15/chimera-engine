@@ -1,10 +1,14 @@
 #include "chimera/data/text.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace chimera::data {
 namespace {
@@ -16,6 +20,66 @@ std::string read_file(const std::string& path) {
     buffer << input.rdbuf();
     return buffer.str();
 }
+
+// Encoding is the slowest part of loading a BPE corpus: one merge-heap pass over
+// every byte, single threaded. A merge can only join two symbols that are adjacent
+// *in the merge table*, so when no learned token contains a newline, cutting the
+// text at newlines cannot change a single id, and the chunks encode in parallel.
+std::vector<std::uint32_t> encode_corpus(std::string_view text,
+                                        const BpeTokenizer& tokenizer) {
+    constexpr std::size_t kMinChunk = 4U << 20;
+    const unsigned hardware = std::thread::hardware_concurrency();
+    const std::size_t workers = hardware == 0 ? 1 : hardware;
+    if (workers <= 1 || text.size() < 2 * kMinChunk || !tokenizer.tokens_avoid('\n')) {
+        return tokenizer.encode(text);
+    }
+
+    const std::size_t target = text.size() / workers;
+    std::vector<std::size_t> bounds{0};
+    std::size_t cursor = target;
+    while (bounds.size() < workers && cursor < text.size()) {
+        const std::size_t newline = text.find('\n', cursor);
+        if (newline == std::string_view::npos) break;
+        bounds.push_back(newline + 1);
+        cursor = newline + 1 + target;
+    }
+    bounds.push_back(text.size());
+
+    std::vector<std::vector<std::uint32_t>> parts(bounds.size() - 1);
+    std::exception_ptr failure;
+    std::vector<std::thread> pool;
+    pool.reserve(parts.size());
+    for (std::size_t chunk = 0; chunk < parts.size(); ++chunk) {
+        pool.emplace_back([&, chunk] {
+            try {
+                parts[chunk] = tokenizer.encode(
+                    text.substr(bounds[chunk], bounds[chunk + 1] - bounds[chunk]));
+            } catch (...) {
+                failure = std::current_exception();
+            }
+        });
+    }
+    for (auto& thread : pool) thread.join();
+    if (failure) std::rethrow_exception(failure);
+
+    std::size_t total = 0;
+    for (const auto& part : parts) total += part.size();
+    std::vector<std::uint32_t> ids;
+    ids.reserve(total);
+    for (const auto& part : parts) ids.insert(ids.end(), part.begin(), part.end());
+    return ids;
+}
+
+std::uint64_t fnv1a(std::string_view data) {
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    for (const char byte : data) {
+        hash ^= static_cast<std::uint64_t>(static_cast<unsigned char>(byte));
+        hash *= 0x100000001b3ULL;
+    }
+    return hash;
+}
+
+constexpr std::uint64_t kTokenCacheMagic = 0x314b4f545f4d4843ULL;  // "CHM_TOK1"
 
 } // namespace
 
@@ -72,7 +136,61 @@ TextCorpus TextCorpus::from_file(const std::string& path, const BpeTokenizer& to
 TextCorpus TextCorpus::from_text(std::string_view text, const BpeTokenizer& tokenizer,
                                 std::size_t stride) {
     if (text.empty()) throw std::invalid_argument("text corpus must not be empty");
-    return TextCorpus(tokenizer.encode(text), stride, tokenizer.vocabulary_size());
+    return TextCorpus(encode_corpus(text, tokenizer), stride, tokenizer.vocabulary_size());
+}
+
+TextCorpus TextCorpus::from_file_cached(const std::string& path,
+                                       const BpeTokenizer& tokenizer, std::size_t stride,
+                                       const std::string& cache_path) {
+    const auto text = read_file(path);
+    if (text.empty()) throw std::runtime_error("text corpus is empty: " + path);
+    const std::uint64_t tokenizer_hash = fnv1a(tokenizer.to_blob());
+    const auto bytes = static_cast<std::uint64_t>(text.size());
+
+    if (!cache_path.empty()) {
+        std::ifstream cache(cache_path, std::ios::binary);
+        if (cache) {
+            std::uint64_t magic = 0;
+            std::uint64_t cached_hash = 0;
+            std::uint64_t cached_bytes = 0;
+            std::uint64_t count = 0;
+            if (cache.read(reinterpret_cast<char*>(&magic), sizeof(magic)) &&
+                cache.read(reinterpret_cast<char*>(&cached_hash), sizeof(cached_hash)) &&
+                cache.read(reinterpret_cast<char*>(&cached_bytes), sizeof(cached_bytes)) &&
+                cache.read(reinterpret_cast<char*>(&count), sizeof(count)) &&
+                magic == kTokenCacheMagic && cached_hash == tokenizer_hash &&
+                cached_bytes == bytes && count > 0) {
+                std::vector<std::uint32_t> ids(static_cast<std::size_t>(count));
+                if (cache.read(reinterpret_cast<char*>(ids.data()),
+                               static_cast<std::streamsize>(count * sizeof(std::uint32_t)))) {
+                    return TextCorpus(std::move(ids), stride, tokenizer.vocabulary_size());
+                }
+            }
+        }
+    }
+
+    auto ids = encode_corpus(text, tokenizer);
+
+    if (!cache_path.empty()) {
+        const std::string temporary = cache_path + ".part";
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        if (out) {
+            const std::uint64_t count = ids.size();
+            out.write(reinterpret_cast<const char*>(&kTokenCacheMagic), sizeof(std::uint64_t));
+            out.write(reinterpret_cast<const char*>(&tokenizer_hash), sizeof(tokenizer_hash));
+            out.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+            out.write(reinterpret_cast<const char*>(&count), sizeof(count));
+            out.write(reinterpret_cast<const char*>(ids.data()),
+                      static_cast<std::streamsize>(ids.size() * sizeof(std::uint32_t)));
+            out.close();
+            if (out) {
+                std::rename(temporary.c_str(), cache_path.c_str());
+            } else {
+                std::remove(temporary.c_str());
+            }
+        }
+    }
+    return TextCorpus(std::move(ids), stride, tokenizer.vocabulary_size());
 }
 
 std::size_t TextCorpus::examples(std::size_t length) const noexcept {

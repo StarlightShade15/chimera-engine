@@ -69,6 +69,11 @@ public:
     [[nodiscard]] std::string decode(std::span<const std::uint32_t> ids) const;
     [[nodiscard]] std::string decode(const std::vector<std::uint32_t>& ids) const;
 
+    // True when no learned token contains `byte`. Encoding can then be cut at every
+    // occurrence of that byte without changing the output, which is what makes
+    // parallel corpus encoding exact rather than approximate.
+    [[nodiscard]] bool tokens_avoid(char byte) const;
+
     // Compact text form carried inside checkpoints so a resumed or generated run does
     // not depend on a sidecar tokenizer file.
     [[nodiscard]] std::string to_blob() const;

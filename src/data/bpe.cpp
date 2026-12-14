@@ -268,28 +268,41 @@ std::uint32_t BpeTokenizer::rank_of(std::uint32_t left, std::uint32_t right) con
     return it == ranks_.end() ? kNoRank : it->second;
 }
 
-std::vector<std::uint32_t> BpeTokenizer::encode(std::string_view text) const {
-    std::vector<std::uint32_t> ids;
-    ids.reserve(text.size());
-    for (const char raw : text) {
-        ids.push_back(static_cast<std::uint32_t>(static_cast<unsigned char>(raw)));
+bool BpeTokenizer::tokens_avoid(char byte) const {
+    if (pieces_.size() != vocabulary_size()) return false;
+    for (std::size_t id = byte_size; id < pieces_.size(); ++id) {
+        if (pieces_[id].find(byte) != std::string::npos) return false;
     }
-    const std::size_t count = ids.size();
+    return true;
+}
+
+std::vector<std::uint32_t> BpeTokenizer::encode(std::string_view text) const {
+    // Link indices are 32-bit so a 200 MB corpus costs 13 bytes per symbol instead
+    // of 21; that is the difference between fitting in RAM and swapping.
+    if (text.size() >= 0xfffffffeULL) {
+        throw std::invalid_argument(
+            "BPE encoding input exceeds 4 GiB; encode it in pieces");
+    }
+    const auto count = static_cast<std::uint32_t>(text.size());
+    std::vector<std::uint32_t> ids(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        ids[i] = static_cast<std::uint32_t>(static_cast<unsigned char>(text[i]));
+    }
     if (count < 2 || merges_.empty()) return ids;
 
     // Doubly linked list over symbol positions plus a min-heap of merge candidates.
     // Stale heap entries are recognised by re-checking the pair rank at pop time.
-    const std::size_t none = count;
-    std::vector<std::size_t> previous(count);
-    std::vector<std::size_t> next(count);
+    constexpr std::uint32_t none = 0xffffffffU;
+    std::vector<std::uint32_t> previous(count);
+    std::vector<std::uint32_t> next(count);
     std::vector<char> alive(count, 1);
-    for (std::size_t i = 0; i < count; ++i) {
+    for (std::uint32_t i = 0; i < count; ++i) {
         previous[i] = i == 0 ? none : i - 1;
         next[i] = i + 1;
     }
-    using Candidate = std::pair<std::uint32_t, std::size_t>;
+    using Candidate = std::pair<std::uint32_t, std::uint32_t>;
     std::priority_queue<Candidate, std::vector<Candidate>, std::greater<Candidate>> pending;
-    for (std::size_t i = 0; i + 1 < count; ++i) {
+    for (std::uint32_t i = 0; i + 1 < count; ++i) {
         const auto rank = rank_of(ids[i], ids[i + 1]);
         if (rank != kNoRank) pending.emplace(rank, i);
     }
@@ -315,7 +328,7 @@ std::vector<std::uint32_t> BpeTokenizer::encode(std::string_view text) const {
 
     std::vector<std::uint32_t> merged;
     merged.reserve(count);
-    for (std::size_t i = 0; i < count; ++i) {
+    for (std::uint32_t i = 0; i < count; ++i) {
         if (alive[i] != 0) merged.push_back(ids[i]);
     }
     return merged;

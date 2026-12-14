@@ -257,7 +257,8 @@ int run_check(const Options& options, chimera::model::ChimeraConfig config,
     }
     std::optional<chimera::data::TextCorpus> corpus;
     if (tokenizer) {
-        corpus.emplace(chimera::data::TextCorpus::from_file(options.data_path, *tokenizer));
+        corpus.emplace(chimera::data::TextCorpus::from_file_cached(
+            options.data_path, *tokenizer, 0, options.data_path + ".tokens"));
     } else {
         corpus.emplace(chimera::data::TextCorpus::from_file(options.data_path));
     }
@@ -441,7 +442,8 @@ int main(int argc, char** argv) {
 
         std::optional<chimera::data::TextCorpus> corpus;
         if (tokenizer) {
-            corpus.emplace(chimera::data::TextCorpus::from_file(options.data_path, *tokenizer));
+            corpus.emplace(chimera::data::TextCorpus::from_file_cached(
+                options.data_path, *tokenizer, 0, options.data_path + ".tokens"));
         } else {
             corpus.emplace(chimera::data::TextCorpus::from_file(options.data_path));
         }

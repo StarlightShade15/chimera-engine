@@ -44,6 +44,15 @@ public:
                                               const BpeTokenizer& tokenizer,
                                               std::size_t stride = 0);
 
+    // Same tokenization as from_file(path, tokenizer, stride), but the ids are cached
+    // next to the corpus. A restart with the same tokenizer and the same file size
+    // loads in milliseconds instead of re-encoding hundreds of megabytes; any
+    // mismatch in the header re-encodes and rewrites the cache.
+    [[nodiscard]] static TextCorpus from_file_cached(const std::string& path,
+                                                     const BpeTokenizer& tokenizer,
+                                                     std::size_t stride,
+                                                     const std::string& cache_path);
+
     [[nodiscard]] std::size_t size() const noexcept { return tokens_.size(); }
     [[nodiscard]] std::size_t stride() const noexcept { return stride_; }
     [[nodiscard]] std::size_t vocabulary() const noexcept { return vocabulary_; }
