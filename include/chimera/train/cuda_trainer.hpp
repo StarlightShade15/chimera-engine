@@ -72,6 +72,11 @@ struct CudaProfile {
     double tail_backward = 0.0;
     double deltanet_backward = 0.0;
     double attention_backward = 0.0;
+    // The three kernels plus the two RoPE passes, so the 10 ms the single 6M attention
+    // layer spends here can be attributed rather than guessed at.
+    double attention_score_backward = 0.0;
+    double attention_query_backward = 0.0;
+    double attention_kv_backward = 0.0;
     double embedding_backward = 0.0;
     double gradient_norm = 0.0;
     double optimizer = 0.0;

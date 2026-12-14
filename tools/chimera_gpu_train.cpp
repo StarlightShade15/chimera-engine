@@ -633,7 +633,10 @@ int main(int argc, char** argv) {
                               << " dfwd " << p.deltanet_forward << " afwd " << p.attention_forward
                               << " head " << p.head << " | tail " << p.tail_backward
                               << " dbwd " << p.deltanet_backward << " abwd " << p.attention_backward
-                              << " emb " << p.embedding_backward << " gnorm " << p.gradient_norm
+                              << " (score " << p.attention_score_backward << " query "
+                              << p.attention_query_backward << " kv " << p.attention_kv_backward
+                              << ')' << " emb " << p.embedding_backward
+                              << " gnorm " << p.gradient_norm
                               << " reduce " << p.reduction << " adamw " << p.optimizer
                               << " transfer MiB " << (p.transferred_bytes / 1048576.0) << '\n'
                               << "          layers: setup " << p.layer_setup

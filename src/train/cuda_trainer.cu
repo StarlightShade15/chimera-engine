@@ -2512,6 +2512,7 @@ void Replica::backward() {
             zero(attn_dense_p, dense_slots);
             zero(attn_dense_w, dense_slots);
             const dim3 score_grid(static_cast<unsigned>(blocks_for(rows * heads)));
+            auto attention_clock = std::chrono::steady_clock::now();
             if (head_dim == 16)
                 attention_score_backward_kernel<4><<<score_grid, kThreads>>>(
                     g.d_mixed_input, s.probabilities, attn_positions, attn_scratch, s.vp,
@@ -2548,6 +2549,7 @@ void Replica::backward() {
                     static_cast<int>(mc.local_attention_window), historical_blocks,
                     historical_count, static_cast<int>(mc.historical_block_size),
                     static_cast<int>(attn_capacity), lengths);
+            section.attention_score_backward += lap(attention_clock);
             attention_query_grad_kernel<<<blocks_for(rows * qwidth), kThreads>>>(
                 g.d_rq, s.rk, attn_dense_w, attn_positions, static_cast<int>(batch),
                 static_cast<int>(sequence), static_cast<int>(heads),
@@ -2555,10 +2557,12 @@ void Replica::backward() {
                 static_cast<int>(mc.local_attention_window), historical_blocks,
                 historical_count, static_cast<int>(mc.historical_block_size),
                 static_cast<int>(attn_capacity), lengths);
+            section.attention_query_backward += lap(attention_clock);
             attention_key_value_grad_kernel<<<blocks_for(rows * kwidth), kThreads>>>(
                 g.d_rk, g.d_vp, s.rq, g.d_mixed_input, attn_dense_p, attn_dense_w,
                 static_cast<int>(batch), static_cast<int>(sequence), static_cast<int>(heads),
                 static_cast<int>(kv_heads), static_cast<int>(head_dim), lengths);
+            section.attention_kv_backward += lap(attention_clock);
             // rope_backward overwrites d_qp/d_kp element by element, so only the
             // accumulated d_vp needs clearing.
             rope_backward_kernel<<<blocks_for(rows * qwidth / 2), kThreads>>>(
