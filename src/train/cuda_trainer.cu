@@ -1024,10 +1024,17 @@ __global__ void deltanet_backward_kernel(
     const int pitch = head_dim + 1;
 
     extern __shared__ float shared[];
-    float* adjoint = shared;                        // this lane's column of dS
+    // dS is read two ways at every position: each lane walks its own *column* (the update,
+    // the dk projection, the gamma dot) and reads its own *row* (the residual dot). A
+    // register array can serve only one orientation, so the column is kept in registers and
+    // the matrix is written out once per position for the row read. That costs one shared
+    // store per element per position where the fully shared version issued a read and a
+    // write for the column and another read for each row.
+    float adjoint[kHeadDim];
+    float* adjoint_row = shared;                    // the same column, written out
     // Read S_pos directly from history. Only S_prev and dS need shared
     // storage, including on devices with a 48 KiB per-block limit.
-    float* previous = adjoint + head_dim * pitch;
+    float* previous = adjoint_row + head_dim * pitch;
     // S_pos, staged coalesced. The two products below need it column-wise and row-wise;
     // reading it from global memory row-wise costs one 128-byte line per lane per element
     // -- 2,048 sectors per position per block, 1.0 GiB of traffic per DeltaNet layer at
@@ -1047,7 +1054,7 @@ __global__ void deltanet_backward_kernel(
     float* gate_beta = d_normalized_k + head_dim;
     float* gate_gamma = gate_beta + head_dim;
 
-    for (int di = 0; di < head_dim; ++di) adjoint[di * pitch + dv] = 0.0F;
+    for (int di = 0; di < head_dim; ++di) adjoint[di] = 0.0F;
     __syncthreads();
 
     const int width = heads * head_dim;
@@ -1125,11 +1132,13 @@ __global__ void deltanet_backward_kernel(
         // Adjoint update and the dk projection share one traversal of the column.
 #pragma unroll
         for (int di = 0; di < head_dim; ++di) {
-            float& adjoint_value = adjoint[di * pitch + dv];
-            adjoint_value += normalized_q[di] * dy[dv];
-            total += adjoint_value * normalized_k[di];
+            adjoint[di] += normalized_q[di] * dy[dv];
+            total += adjoint[di] * normalized_k[di];
         }
         dr[dv] = beta_gate * total;
+        // The row read below is the one use that needs the matrix across lanes.
+#pragma unroll
+        for (int di = 0; di < head_dim; ++di) adjoint_row[di * pitch + dv] = adjoint[di];
         __syncthreads();
 
         // Row-wise gradients. Lane dv owns row dv for the two vector products, and holds
@@ -1149,7 +1158,7 @@ __global__ void deltanet_backward_kernel(
         float gamma_partial = 0.0F;
         if (has_previous) {
             for (int di = 0; di < head_dim; ++di) {
-                gamma_partial += adjoint[di * pitch + dv] * previous[di * pitch + dv];
+                gamma_partial += adjoint[di] * previous[di * pitch + dv];
             }
         }
         {
@@ -1158,7 +1167,7 @@ __global__ void deltanet_backward_kernel(
             for (int d = 0; d < head_dim; ++d) {
                 sum_q += (kStage ? current_state[dv * pitch + d] : current[dv * head_dim + d]) *
                          dy[d];
-                sum_residual += adjoint[dv * pitch + d] * residual[d];
+                sum_residual += adjoint_row[dv * pitch + d] * residual[d];
             }
             float sum_k = sum_residual * beta_gate;
             if (has_previous) {
@@ -1231,8 +1240,7 @@ __global__ void deltanet_backward_kernel(
 
 #pragma unroll
         for (int di = 0; di < head_dim; ++di) {
-            adjoint[di * pitch + dv] =
-                decay_gate * adjoint[di * pitch + dv] - normalized_k[di] * dr[dv];
+            adjoint[di] = decay_gate * adjoint[di] - normalized_k[di] * dr[dv];
         }
         __syncthreads();
     }
