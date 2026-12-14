@@ -26,7 +26,7 @@ std::string read_file(const std::string& path) {
 // *in the merge table*, so when no learned token contains a newline, cutting the
 // text at newlines cannot change a single id, and the chunks encode in parallel.
 std::vector<std::uint32_t> encode_corpus(std::string_view text,
-                                        const BpeTokenizer& tokenizer) {
+                                        const LearnedTokenizer& tokenizer) {
     constexpr std::size_t kMinChunk = 4U << 20;
     const unsigned hardware = std::thread::hardware_concurrency();
     const std::size_t workers = hardware == 0 ? 1 : hardware;
@@ -126,21 +126,21 @@ TextCorpus TextCorpus::from_file(const std::string& path, std::size_t stride) {
     return TextCorpus(ByteTokenizer{}.encode(text), stride);
 }
 
-TextCorpus TextCorpus::from_file(const std::string& path, const BpeTokenizer& tokenizer,
+TextCorpus TextCorpus::from_file(const std::string& path, const LearnedTokenizer& tokenizer,
                                 std::size_t stride) {
     const auto text = read_file(path);
     if (text.empty()) throw std::runtime_error("text corpus is empty: " + path);
     return from_text(text, tokenizer, stride);
 }
 
-TextCorpus TextCorpus::from_text(std::string_view text, const BpeTokenizer& tokenizer,
+TextCorpus TextCorpus::from_text(std::string_view text, const LearnedTokenizer& tokenizer,
                                 std::size_t stride) {
     if (text.empty()) throw std::invalid_argument("text corpus must not be empty");
     return TextCorpus(encode_corpus(text, tokenizer), stride, tokenizer.vocabulary_size());
 }
 
 TextCorpus TextCorpus::from_file_cached(const std::string& path,
-                                       const BpeTokenizer& tokenizer, std::size_t stride,
+                                       const LearnedTokenizer& tokenizer, std::size_t stride,
                                        const std::string& cache_path) {
     const auto text = read_file(path);
     if (text.empty()) throw std::runtime_error("text corpus is empty: " + path);
@@ -256,7 +256,7 @@ TextCorpus concatenate_files(const std::vector<std::string>& paths, std::size_t 
 }
 
 TextCorpus concatenate_files(const std::vector<std::string>& paths,
-                             const BpeTokenizer& tokenizer, std::size_t stride) {
+                             const LearnedTokenizer& tokenizer, std::size_t stride) {
     return TextCorpus::from_text(concatenate_text(paths), tokenizer, stride);
 }
 

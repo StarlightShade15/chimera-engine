@@ -489,3 +489,43 @@ the fast path; the number above is the CPU floor, not a GPU measurement.
 `chimera_bpe` has the same two methods, so a tokenizer can be trained with no CUDA
 toolkit at all. On a 200 MB corpus prefer `--limit-bytes 33554432`: 32 MB is enough to
 estimate 4096 merges and cuts the host runtime proportionally.
+
+### ByteGram tokenizer
+
+The CPU tool also supports two modes based on
+[ByteLevelTokenizer](https://github.com/StarlightShade15/ByteLevelTokenizer).
+Both CPU and CUDA training accept the resulting vocabulary. For the 6M configuration,
+fit a vocabulary on the first 2 MiB of TinyStories and start a fresh training run.
+
+```sh
+build/chimera_bpe --method bytegram-word --input stories.txt --limit-bytes 2097152 \
+  --vocab 4096 --output bytegram-word.tok
+build/chimera_gpu_train --model configs/chimera-6m.json --data stories.txt \
+  --tokenizer bytegram-word.tok --devices 0,1 --batch 8 --micro-batch 2 --sequence 32 \
+  --seed 1234 --activations recompute --auto-offload --vram-mb 7168 --ram-mb 6144 \
+  --lr 0.003 --min-lr 0.0001 --weight-decay 0.01 --schedule cosine --warmup 10 \
+  --steps 100 --checkpoint chimera-6m-bytegram-word.ckpt --checkpoint-every 50 --save
+```
+
+`--vocab` includes the 256 raw byte IDs. Both modes take the longest available
+match and preserve every byte, including invalid UTF-8.
+
+- `--method bytegram-word` learns pieces up to 16 bytes long within whitespace
+  boundaries, allowing a leading space. It allocates up to half of the learned
+  IDs to frequent words, counting punctuation variants together. The remaining
+  IDs go to fragments ranked by how many current tokens they would save.
+  It repeats the scoring after every 128 additions. Version 2 vocabularies
+  store each learned piece as hexadecimal bytes in ID order.
+- `--method bytegram` retains the version 1 algorithm. It ranks overlapping
+  2–6 byte patterns by frequency times log length. For 4,096 total IDs, it
+  tries 6,144 candidates and keeps the 3,840 with the greatest savings,
+  measured as greedy matches times (length − 1).
+
+The CLI reports the sample's packed 16-bit payload size, excluding the vocabulary.
+The trainer uses 32-bit IDs in memory and in its text cache.
+
+The checkpoint embeds the ordered vocabulary. Omit `--tokenizer` on resume
+or generation to reuse it. Changing vocabularies requires a fresh model because
+the same ID can represent different text. For cross-tokenizer comparisons,
+score the same held-out bytes and divide summed negative log likelihood in
+nats by the byte count and by ln(2) to get bits per byte.

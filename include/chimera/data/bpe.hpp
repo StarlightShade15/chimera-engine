@@ -1,5 +1,7 @@
 #pragma once
 
+#include "chimera/data/tokenizer.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -18,7 +20,7 @@ namespace chimera::data {
 //
 // Unlike ByteTokenizer this needs trained merges, but it is able to use a larger
 // vocabulary instead of leaving most softmax rows unreachable.
-class BpeTokenizer {
+class BpeTokenizer : public LearnedTokenizer {
 public:
     static constexpr std::size_t byte_size = 256;
     static constexpr std::size_t max_vocabulary_size = 65536;
@@ -62,21 +64,22 @@ public:
         std::string_view text, std::size_t target_vocabulary,
         const std::function<void(std::size_t, std::size_t)>& progress = {});
 
-    [[nodiscard]] std::size_t vocabulary_size() const noexcept { return byte_size + merges_.size(); }
+    [[nodiscard]] std::string_view name() const noexcept override { return "BPE"; }
+    [[nodiscard]] std::size_t vocabulary_size() const noexcept override { return byte_size + merges_.size(); }
     [[nodiscard]] std::size_t merge_count() const noexcept { return merges_.size(); }
 
-    [[nodiscard]] std::vector<std::uint32_t> encode(std::string_view text) const;
-    [[nodiscard]] std::string decode(std::span<const std::uint32_t> ids) const;
+    [[nodiscard]] std::vector<std::uint32_t> encode(std::string_view text) const override;
+    [[nodiscard]] std::string decode(std::span<const std::uint32_t> ids) const override;
     [[nodiscard]] std::string decode(const std::vector<std::uint32_t>& ids) const;
 
     // True when no learned token contains `byte`. Encoding can then be cut at every
     // occurrence of that byte without changing the output, which is what makes
     // parallel corpus encoding exact rather than approximate.
-    [[nodiscard]] bool tokens_avoid(char byte) const;
+    [[nodiscard]] bool tokens_avoid(char byte) const override;
 
     // Compact text form carried inside checkpoints so a resumed or generated run does
     // not depend on a sidecar tokenizer file.
-    [[nodiscard]] std::string to_blob() const;
+    [[nodiscard]] std::string to_blob() const override;
     [[nodiscard]] static BpeTokenizer from_blob(std::string_view blob);
 
 private:

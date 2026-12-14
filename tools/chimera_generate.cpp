@@ -215,18 +215,18 @@ int main(int argc, char** argv) {
             }
             tokenizer_blob = requested;
         }
-        std::optional<chimera::data::BpeTokenizer> bpe;
-        if (!tokenizer_blob.empty()) bpe.emplace(chimera::data::BpeTokenizer::from_blob(tokenizer_blob));
-        const auto vocabulary = bpe ? bpe->vocabulary_size()
+        std::unique_ptr<chimera::data::LearnedTokenizer> tokenizer;
+        if (!tokenizer_blob.empty()) tokenizer = chimera::data::LearnedTokenizer::from_blob(tokenizer_blob);
+        const auto vocabulary = tokenizer ? tokenizer->vocabulary_size()
                                     : chimera::data::ByteTokenizer::vocabulary_size;
         if (vocabulary > config.vocab_size) {
             throw std::runtime_error("the tokenizer vocabulary exceeds the model vocabulary");
         }
         const auto encode_text = [&](std::string_view text) -> std::vector<std::uint32_t> {
-            return bpe ? bpe->encode(text) : chimera::data::ByteTokenizer{}.encode(text);
+            return tokenizer ? tokenizer->encode(text) : chimera::data::ByteTokenizer{}.encode(text);
         };
         const auto decode_token = [&](std::uint32_t id) -> std::string {
-            if (bpe) return bpe->decode(std::vector<std::uint32_t>{id});
+            if (tokenizer) return tokenizer->decode(std::vector<std::uint32_t>{id});
             if (id >= chimera::data::ByteTokenizer::vocabulary_size) {
                 throw std::runtime_error("byte tokenizer cannot decode this id");
             }
@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
                   << " (step " << checkpoint.step << ")\n"
                   << "  parameters          : " << model.count_parameters() << '\n'
                   << "  tokenizer           : "
-                  << (bpe ? "BPE, " + std::to_string(bpe->vocabulary_size()) + " tokens"
+                  << (tokenizer ? std::string(tokenizer->name()) + ", " + std::to_string(tokenizer->vocabulary_size()) + " tokens"
                           : std::string("raw bytes, 256 tokens")) << '\n'
                   << "  prompt tokens       : " << prompt_tokens.size() << '\n'
                   << "  kv capacity         : "

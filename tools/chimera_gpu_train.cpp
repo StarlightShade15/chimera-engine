@@ -136,7 +136,7 @@ void usage() {
         << "\n"
         << "  --model path          model configuration JSON (default configs/chimera-6m.json)\n"
         << "  --data path           text corpus, or use --shard\n"
-        << "  --tokenizer path      BPE tokenizer blob; omit to train on raw bytes\n"
+        << "  --tokenizer path      BPE or ByteGram blob; omit to train on raw bytes\n"
         << "  --shard path          memory-mapped CTOK input (repeatable)\n"
         << "  --shard-weight F      sampling multiplier for the preceding shard\n"
         << "  --devices 0,1         visible GPU indices (default 0)\n"
@@ -491,15 +491,15 @@ int main(int argc, char** argv) {
             tokenizer_blob = resume_state->tokenizer;
             std::cout << "  tokenizer           : adopted from the checkpoint\n";
         }
-        std::optional<chimera::data::BpeTokenizer> tokenizer;
+        std::unique_ptr<chimera::data::LearnedTokenizer> tokenizer;
         if (!tokenizer_blob.empty()) {
-            tokenizer.emplace(chimera::data::BpeTokenizer::from_blob(tokenizer_blob));
+            tokenizer = chimera::data::LearnedTokenizer::from_blob(tokenizer_blob);
             if (tokenizer->vocabulary_size() > config.vocab_size) {
                 throw std::invalid_argument(
                     "the tokenizer vocabulary is larger than the model vocabulary");
             }
-            std::cout << "  tokenizer           : BPE, " << tokenizer->vocabulary_size()
-                      << " tokens (" << tokenizer->merge_count() << " merges)\n";
+            std::cout << "  tokenizer           : " << tokenizer->name() << ", " << tokenizer->vocabulary_size()
+                      << " tokens\n";
         } else if (options.shards.empty()) {
             if (config.vocab_size < chimera::data::ByteTokenizer::vocabulary_size) {
                 throw std::invalid_argument(

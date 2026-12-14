@@ -15,8 +15,7 @@ namespace chimera::data {
 
 // Byte-level tokenizer: the token id is the byte value (0..255), so no trained
 // vocabulary is needed and arbitrary UTF-8 input round trips exactly. This is what the
-// engine trains on when no BPE blob is supplied; BpeTokenizer is the learned
-// alternative and is what the recorded text runs used.
+// engine trains on when no trained tokenizer is supplied.
 class ByteTokenizer {
 public:
     static constexpr std::size_t vocabulary_size = 256;
@@ -36,12 +35,12 @@ public:
                         std::size_t vocabulary = ByteTokenizer::vocabulary_size);
     // Byte-tokenized loading (no trained vocabulary required).
     [[nodiscard]] static TextCorpus from_file(const std::string& path, std::size_t stride = 0);
-    // BPE-tokenized loading.
+    // Loading with a learned tokenizer.
     [[nodiscard]] static TextCorpus from_file(const std::string& path,
-                                              const BpeTokenizer& tokenizer,
+                                              const LearnedTokenizer& tokenizer,
                                               std::size_t stride = 0);
     [[nodiscard]] static TextCorpus from_text(std::string_view text,
-                                              const BpeTokenizer& tokenizer,
+                                              const LearnedTokenizer& tokenizer,
                                               std::size_t stride = 0);
 
     // Same tokenization as from_file(path, tokenizer, stride), but the ids are cached
@@ -49,7 +48,7 @@ public:
     // loads in milliseconds instead of re-encoding hundreds of megabytes; any
     // mismatch in the header re-encodes and rewrites the cache.
     [[nodiscard]] static TextCorpus from_file_cached(const std::string& path,
-                                                     const BpeTokenizer& tokenizer,
+                                                     const LearnedTokenizer& tokenizer,
                                                      std::size_t stride,
                                                      const std::string& cache_path);
 
@@ -77,7 +76,7 @@ private:
 [[nodiscard]] TextCorpus concatenate_files(const std::vector<std::string>& paths,
                                            std::size_t stride = 0);
 [[nodiscard]] TextCorpus concatenate_files(const std::vector<std::string>& paths,
-                                           const BpeTokenizer& tokenizer,
+                                           const LearnedTokenizer& tokenizer,
                                            std::size_t stride = 0);
 // Reads every file into one string in the given order, separated by newlines.
 [[nodiscard]] std::string concatenate_text(const std::vector<std::string>& paths);

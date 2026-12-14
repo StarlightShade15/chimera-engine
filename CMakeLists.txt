@@ -28,6 +28,7 @@ add_library(chimera_core
     src/data/synthetic.cpp
     src/data/text.cpp
     src/data/bpe.cpp
+    src/data/bytegram.cpp
     src/data/mmap.cpp
     src/data/dataset.cpp
 )

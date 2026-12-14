@@ -247,23 +247,23 @@ int main(int argc, char** argv) {
         // run adopts it, and an explicit --tokenizer must agree with it exactly.
         std::string tokenizer_blob;
         if (!options.tokenizer_path.empty()) tokenizer_blob = read_text_file(options.tokenizer_path);
-        if (!trainer.tokenizer().empty()) {
+        if (resumed) {
             if (!tokenizer_blob.empty() && tokenizer_blob != trainer.tokenizer()) {
                 throw std::invalid_argument(
                     "the checkpoint was trained with a different tokenizer than --tokenizer");
             }
             tokenizer_blob = trainer.tokenizer();
         }
-        std::optional<chimera::data::BpeTokenizer> tokenizer;
+        std::unique_ptr<chimera::data::LearnedTokenizer> tokenizer;
         if (!tokenizer_blob.empty()) {
-            tokenizer.emplace(chimera::data::BpeTokenizer::from_blob(tokenizer_blob));
+            tokenizer = chimera::data::LearnedTokenizer::from_blob(tokenizer_blob);
             if (tokenizer->vocabulary_size() > config.vocab_size) {
                 throw std::invalid_argument(
                     "the tokenizer vocabulary is larger than the model vocabulary");
             }
             trainer.set_tokenizer(tokenizer_blob);
-            std::cout << "  tokenizer           : BPE, " << tokenizer->vocabulary_size()
-                      << " tokens (" << tokenizer->merge_count() << " merges)\n";
+            std::cout << "  tokenizer           : " << tokenizer->name() << ", " << tokenizer->vocabulary_size()
+                      << " tokens\n";
         } else if (options.shards.empty()) {
             if (config.vocab_size < chimera::data::ByteTokenizer::vocabulary_size) {
                 throw std::invalid_argument(

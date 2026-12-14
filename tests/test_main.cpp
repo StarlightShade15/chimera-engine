@@ -3,6 +3,7 @@
 #include "chimera/checkpoint/checkpoint.hpp"
 #include "chimera/core/thread_pool.hpp"
 #include "chimera/data/dataset.hpp"
+#include "chimera/data/bytegram.hpp"
 #include "chimera/data/text.hpp"
 #include "chimera/model/model.hpp"
 #include "chimera/quantization/quantize.hpp"
@@ -1106,6 +1107,63 @@ void test_byte_tokenizer_and_text_corpus() {
     std::filesystem::remove(path);
 }
 
+void test_bytegram_tokenizer() {
+    using namespace chimera::data;
+    std::string raw = "ABC <unk> @-@ \xe2\x80\x93\nABC abc\n";
+    for (int i = 0; i < 256; ++i) raw.push_back(static_cast<char>(i));
+    const auto tokenizer = ByteGramTokenizer::train(raw, 4096);
+    auto restored = LearnedTokenizer::from_blob(tokenizer.to_blob());
+    const auto ids = tokenizer.encode(raw);
+    check(restored->name() == "ByteGram" && restored->encode(raw) == ids &&
+          restored->decode(ids) == raw && !restored->tokens_avoid('\n'),
+          "ByteGram preserves case, markers, newlines and arbitrary bytes across reload");
+    check(ids.size() == (raw.size() + 5) / 6 && tokenizer.encode("").empty(),
+          "ByteGram uses longest matches, including at the end of input");
+    check(tokenizer.to_blob() == ByteGramTokenizer::train(raw, 4096).to_blob(),
+          "ByteGram tie breaking is deterministic");
+    const auto small = ByteGramTokenizer::train("abcdefabcdefabcdefabcdef", 258);
+    check(small.vocabulary_size() == 258 && small.encode("abcdef!") ==
+          std::vector<std::uint32_t>{256, 33}, "realized savings select a six-byte match");
+    std::string english;
+    for (int i = 0; i < 200; ++i) english += "The quick brown fox jumps over the lazy dog. ";
+    const auto learned = ByteGramTokenizer::train(english, 512);
+    const auto learned_ids = learned.encode(english);
+    // 4,500 ids would mean half a byte per id more than the realized pieces can
+    // deliver; a broken candidate pool keeps 9,000 (raw bytes, no piece ever wins).
+    check(learned_ids.size() * 2 <= english.size() &&
+              learned.decode(learned_ids) == english,
+          "ByteGram keeps pieces it realizes on repeated English");
+    check(TextCorpus::from_text(raw, *restored).size() == ids.size(),
+          "text corpus uses the selected algorithm");
+    throws([] { (void)ByteGramTokenizer::train("x", 65537); }, "reject oversized vocabulary");
+    throws([] { (void)ByteGramTokenizer::train("", 300); }, "reject empty training data");
+    throws([&] { (void)small.decode(std::vector<std::uint32_t>{258}); }, "reject unknown id");
+    for (auto bad : {"chimera-bytegram 1\n2\n65536\n65536", "chimera-bytegram 1\n1\n",
+                     "chimera-bytegram 1\n1\n512", "chimera-bytegram 3\n0",
+                     "chimera-bytegram 2\n1\n123", "chimera-bytegram 2\n1\nabzz",
+                     "chimera-bytegram 2\n2\nabcd\nabcd", "chimera-bytegram 2\n1\nff",
+                     "chimera-bytegram 1\n0\nextra"}) {
+        throws([&] { (void)LearnedTokenizer::from_blob(bad); }, "reject malformed ByteGram blob");
+    }
+    const std::string words = " butterflies, butterflies! butterflies? butterfly.\n" + raw;
+    const auto word = ByteGramTokenizer::train_words(words, 320);
+    auto loaded = LearnedTokenizer::from_blob(word.to_blob());
+    check(word.vocabulary_size() == 320 && word.encode(" butterflies").size() == 1,
+          "ByteGram Word pools counts across punctuation for long words");
+    check(loaded->to_blob() == word.to_blob() && loaded->encode(words) == word.encode(words) &&
+          loaded->decode(loaded->encode(words)) == words && loaded->tokens_avoid('\n'),
+          "ByteGram Word preserves original bytes and token IDs across reload");
+    check(word.to_blob() == ByteGramTokenizer::train_words(words, 320).to_blob(),
+          "ByteGram Word training is deterministic");
+    check(ByteGramTokenizer::train_words("\t \n", 4096).vocabulary_size() == 256,
+          "ByteGram Word stops when there are no more candidates");
+    auto overlap = LearnedTokenizer::from_blob("chimera-bytegram 2\n2\n0001\n00010203\n");
+    check(overlap->encode(std::string_view("\0\1\2\3\0\1\2", 7)) ==
+              std::vector<std::uint32_t>{257, 256, 2},
+          "ByteGram selects the longest complete prefix with embedded zeros");
+    throws([] { (void)ByteGramTokenizer::train_words("", 4096); }, "reject empty Word input");
+}
+
 void test_bpe_tokenizer() {
     using namespace chimera;
     std::string text;
@@ -1517,7 +1575,9 @@ int main() {
     test_attention_selection_and_kv_cache();
     test_cached_decode_matches_full_forward();
     test_byte_tokenizer_and_text_corpus();
-    test_bpe_tokenizer();    test_token_dataset();
+    test_bytegram_tokenizer();
+    test_bpe_tokenizer();
+    test_token_dataset();
     test_dtype_encoding();
     test_quantization();
     test_thread_pool();
